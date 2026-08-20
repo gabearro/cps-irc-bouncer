@@ -4,16 +4,16 @@
 ## consumes events, manages client connections, and handles graceful shutdown.
 
 import std/[tables, json, os, strutils, times]
-import ../runtime
-import ../transform
-import ../eventloop
-import ../irc/protocol
-import ../irc/client
-import ../io/streams
-import ../io/unix
-import ../concurrency/channels
-import ../concurrency/taskgroup
-import ../concurrency/signals
+import cps/runtime
+import cps/transform
+import cps/eventloop
+import cps/irc/protocol
+import cps/irc/client
+import cps/io/streams
+import cps/io/unix
+import cps/concurrency/channels
+import cps/concurrency/taskgroup
+import cps/concurrency/signals
 import ./types
 import ./protocol as bprotocol
 import ./buffer

@@ -14,7 +14,7 @@
 ## - discoverBouncer: Re-exported from daemon.nim
 
 import std/[options, tables, strutils]
-import ../irc/protocol
+import cps/irc/protocol
 import ./types
 import ./protocol
 

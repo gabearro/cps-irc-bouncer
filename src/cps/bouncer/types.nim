@@ -4,12 +4,12 @@
 ## channel state tracking, client sessions, and the main Bouncer object.
 
 import std/[tables, os, strutils]
-import ../runtime
-import ../irc/protocol
-import ../irc/client
-import ../io/unix
-import ../io/buffered
-import ../concurrency/taskgroup
+import cps/runtime
+import cps/irc/protocol
+import cps/irc/client
+import cps/io/unix
+import cps/io/buffered
+import cps/concurrency/taskgroup
 
 export protocol, client
 

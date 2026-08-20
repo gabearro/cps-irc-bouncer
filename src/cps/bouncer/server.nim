@@ -4,13 +4,13 @@
 ## state sync, message replay, command routing, and live event broadcast.
 
 import std/[tables, strutils]
-import ../runtime
-import ../transform
-import ../eventloop
-import ../io/streams
-import ../io/unix
-import ../io/buffered
-import ../concurrency/taskgroup
+import cps/runtime
+import cps/transform
+import cps/eventloop
+import cps/io/streams
+import cps/io/unix
+import cps/io/buffered
+import cps/concurrency/taskgroup
 import ./types
 import ./protocol
 import ./buffer

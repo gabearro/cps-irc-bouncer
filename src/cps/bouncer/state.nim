@@ -4,7 +4,7 @@
 ## Returns BufferedMessages for events that should be stored and forwarded.
 
 import std/[tables, times, strutils]
-import ../irc/protocol
+import cps/irc/protocol
 import ./types
 
 # ============================================================
