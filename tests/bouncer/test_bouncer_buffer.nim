@@ -86,6 +86,30 @@ block testGetSinceWithLimit:
   assert msgs[2].id == 3
   echo "PASS: getMessagesSince with limit"
 
+block testGetRecentWithLimit:
+  let rb = newMessageRingBuffer(10)
+  for i in 1 .. 10:
+    rb.push(makeMsg(i.int64, "msg" & $i))
+
+  let msgs = rb.getRecentMessages(3)
+  assert msgs.len == 3
+  assert msgs[0].id == 8
+  assert msgs[1].id == 9
+  assert msgs[2].id == 10
+  echo "PASS: getRecentMessages with limit"
+
+block testGetRecentWrapped:
+  let rb = newMessageRingBuffer(5)
+  for i in 1 .. 8:
+    rb.push(makeMsg(i.int64, "msg" & $i))
+
+  let msgs = rb.getRecentMessages(3)
+  assert msgs.len == 3
+  assert msgs[0].id == 6
+  assert msgs[1].id == 7
+  assert msgs[2].id == 8
+  echo "PASS: getRecentMessages with wraparound"
+
 block testGetSinceWrapped:
   let rb = newMessageRingBuffer(5)
   for i in 1 .. 8:

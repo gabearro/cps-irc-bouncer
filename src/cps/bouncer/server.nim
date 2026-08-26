@@ -10,6 +10,7 @@ import cps/eventloop
 import cps/io/streams
 import cps/io/unix
 import cps/io/buffered
+import cps/io/timeouts
 import cps/concurrency/taskgroup
 import ./types
 import ./protocol
@@ -40,20 +41,25 @@ proc getChannelList*(server: ServerState): seq[ChannelState] =
 # Send helpers
 # ============================================================
 
+const ClientWriteTimeoutMs = 2_000
+
+proc writeClientLine(session: ClientSession, line: string): CpsVoidFuture {.cps.} =
+  ## A browser bridge must never be able to backpressure the IRC event
+  ## consumer indefinitely. Drop a client whose socket cannot drain promptly;
+  ## its next connection can recover every missed message through replay.
+  try:
+    await withTimeout(session.stream.write(line), ClientWriteTimeoutMs)
+  except CatchableError:
+    session.stream.close()
+
 proc sendLine*(session: ClientSession, msg: BouncerMsg): CpsVoidFuture {.cps.} =
   ## Send a bouncer message to a client session as a JSON line.
   let line = msg.toJsonLine() & "\n"
-  try:
-    await session.stream.write(line)
-  except CatchableError:
-    discard  # Client disconnected; will be cleaned up
+  await writeClientLine(session, line)
 
 proc sendLineRaw*(session: ClientSession, line: string): CpsVoidFuture {.cps.} =
   ## Send a raw string line to a client session.
-  try:
-    await session.stream.write(line)
-  except CatchableError:
-    discard
+  await writeClientLine(session, line)
 
 # ============================================================
 # Handshake
@@ -124,7 +130,13 @@ proc replayMessages(bouncer: Bouncer, session: ClientSession,
   let key = bufferKey(serverName, channel)
   if key in bouncer.buffers:
     let rb = bouncer.buffers[key]
-    let messages = rb.getMessagesSince(sinceId, limit)
+    # A negative cursor explicitly requests the newest bounded window. Keep
+    # zero as the long-standing "from the beginning" behavior for clients
+    # that use it for complete initial synchronization.
+    let messages = if sinceId < 0:
+      rb.getRecentMessages(limit)
+    else:
+      rb.getMessagesSince(sinceId, limit)
     let msgCount = messages.len
     for i in 0 ..< msgCount:
       await sendLine(session, BouncerMsg(kind: bmkMessage,

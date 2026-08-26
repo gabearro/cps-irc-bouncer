@@ -168,7 +168,17 @@ proc initServersFromConfig*(bouncer: Bouncer, config: BouncerConfig) =
     )
     bouncer.servers[sc.name] = server
 
-    # Load existing message buffers from disk
+    # Server-wide events (including DCC offers) use the empty target. Restore
+    # that buffer as well as channel history so restarts do not lose pending
+    # file offers and other control-plane events.
+    let serverKey = bufferKey(sc.name, "")
+    bouncer.buffers[serverKey] = loadFromDisk(config.logDir, sc.name, "",
+                                               config.bufferSize)
+    let newestServerEvent = bouncer.buffers[serverKey].newestId()
+    if newestServerEvent > bouncer.nextMsgId:
+      bouncer.nextMsgId = newestServerEvent
+
+    # Load existing channel message buffers from disk.
     for ch in sc.autoJoinChannels:
       let key = bufferKey(sc.name, ch)
       bouncer.buffers[key] = loadFromDisk(config.logDir, sc.name, ch,
@@ -195,47 +205,59 @@ proc getServerEntries(bouncer: Bouncer): seq[(string, ServerState)] =
 # IRC event consumer (one per server)
 # ============================================================
 
-proc consumeIrcEvents*(bouncer: Bouncer, server: ServerState): CpsVoidFuture {.cps.} =
-  ## Read events from an IrcClient and process them:
-  ## update state, buffer messages, broadcast to clients.
-  while bouncer.running:
-    let evt = await server.client.events.recv()
+proc consumeIrcEvent(bouncer: Bouncer, server: ServerState,
+                     evt: IrcEvent): CpsVoidFuture {.cps.} =
+  ## Process one event independently so a malformed line or failed client
+  ## delivery cannot permanently stop a server's live event stream.
+  let messages = processEvent(server, evt)
 
-    # Process event for state tracking + create buffered messages
-    let messages = processEvent(server, evt)
-
-    # Handle special broadcast events
-    case evt.kind
-    of iekConnected:
-      await broadcastServerConnected(bouncer, server.name, server.currentNick)
-    of iekDisconnected:
-      await broadcastServerDisconnected(bouncer, server.name, evt.reason)
-    of iekNick:
-      if evt.nickOld == server.currentNick or evt.nickNew == server.currentNick:
-        await broadcastNickChanged(bouncer, server.name, evt.nickOld, evt.nickNew)
-    of iekTopic, iekMode:
-      # Send channel update
-      let chanName = if evt.kind == iekTopic: evt.topicChannel else: evt.modeTarget
-      let key = chanName.toLowerAscii()
+  case evt.kind
+  of iekConnected:
+    await broadcastServerConnected(bouncer, server.name, server.currentNick)
+  of iekDisconnected:
+    await broadcastServerDisconnected(bouncer, server.name, evt.reason)
+  of iekNick:
+    if evt.nickOld == server.currentNick or evt.nickNew == server.currentNick:
+      await broadcastNickChanged(bouncer, server.name, evt.nickOld, evt.nickNew)
+  of iekTopic, iekMode:
+    let chanName = if evt.kind == iekTopic: evt.topicChannel else: evt.modeTarget
+    let key = chanName.toLowerAscii()
+    if key in server.channels:
+      await broadcastChannelUpdate(bouncer, server.name, server.channels[key])
+  of iekJoin:
+    if evt.joinNick == server.currentNick:
+      let key = evt.joinChannel.toLowerAscii()
       if key in server.channels:
         await broadcastChannelUpdate(bouncer, server.name, server.channels[key])
-    of iekJoin:
-      if evt.joinNick == server.currentNick:
-        let key = evt.joinChannel.toLowerAscii()
-        if key in server.channels:
-          await broadcastChannelUpdate(bouncer, server.name, server.channels[key])
-    else:
-      discard
+  else:
+    discard
 
-    # Buffer and broadcast messages
-    let msgCount = messages.len
-    for i in 0 ..< msgCount:
-      let msg = messages[i]
-      let key = bufferKey(server.name, msg.target)
-      if key notin bouncer.buffers:
-        bouncer.buffers[key] = newMessageRingBuffer(bouncer.config.bufferSize)
-      bouncer.buffers[key].push(msg)
-      await broadcastToClients(bouncer, server.name, msg)
+  let msgCount = messages.len
+  for i in 0 ..< msgCount:
+    let msg = messages[i]
+    let key = bufferKey(server.name, msg.target)
+    if key notin bouncer.buffers:
+      bouncer.buffers[key] = newMessageRingBuffer(bouncer.config.bufferSize)
+    bouncer.buffers[key].push(msg)
+    await broadcastToClients(bouncer, server.name, msg)
+
+proc consumeIrcEvents*(bouncer: Bouncer, server: ServerState): CpsVoidFuture {.cps.} =
+  ## Read events from an IrcClient, preserving the consumer after isolated
+  ## processing or client-delivery failures.
+  var streamOpen = true
+  while bouncer.running and streamOpen:
+    var evt: IrcEvent
+    try:
+      evt = await server.client.events.recv()
+    except CatchableError as error:
+      if bouncer.running and server.name in bouncer.servers:
+        echo "IRC event stream stopped for '", server.name, "': ", error.msg
+      streamOpen = false
+    if streamOpen:
+      try:
+        await consumeIrcEvent(bouncer, server, evt)
+      except CatchableError as error:
+        echo "Skipped IRC event for '", server.name, "': ", error.msg
 
 # ============================================================
 # Dynamic server management
@@ -282,7 +304,18 @@ proc addServer*(bouncer: Bouncer, sc: BouncerServerConfig): CpsVoidFuture {.cps.
   )
   bouncer.servers[sc.name] = srv
 
-  # Load existing buffers
+  # Load the server-wide buffer before channel buffers. DCC offers and
+  # numerics have an empty target and are persisted here.
+  let serverKey = bufferKey(sc.name, "")
+  if serverKey notin bouncer.buffers:
+    bouncer.buffers[serverKey] = loadFromDisk(bouncer.config.logDir, sc.name, "",
+                                               bouncer.config.bufferSize)
+    let newestServerEvent = bouncer.buffers[serverKey].newestId()
+    if newestServerEvent > bouncer.nextMsgId:
+      bouncer.nextMsgId = newestServerEvent
+    srv.nextMsgId = bouncer.nextMsgId
+
+  # Load existing channel buffers.
   let ajcCount = sc.autoJoinChannels.len
   for aji in 0 ..< ajcCount:
     let ch = sc.autoJoinChannels[aji]

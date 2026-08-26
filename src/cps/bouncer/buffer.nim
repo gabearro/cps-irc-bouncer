@@ -71,6 +71,15 @@ proc getMessagesSince*(rb: MessageRingBuffer, sinceId: int64,
       if found >= limit:
         break
 
+proc getRecentMessages*(rb: MessageRingBuffer,
+                        limit: int = 500): seq[BufferedMessage] =
+  ## Return the newest messages, preserving chronological order.
+  let wanted = min(max(limit, 0), rb.count)
+  result = newSeqOfCap[BufferedMessage](wanted)
+  let startIdx = (rb.head - wanted + rb.capacity) mod rb.capacity
+  for i in 0 ..< wanted:
+    result.add rb.buf[(startIdx + i) mod rb.capacity]
+
 # ============================================================
 # JSONL disk persistence
 # ============================================================

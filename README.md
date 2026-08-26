@@ -30,7 +30,7 @@ as a library by another client that speaks the bouncer protocol.
 ## Install
 
 ```sh
-nimble install https://github.com/gabearro/cps-irc-bouncer@#v1.0.0
+nimble install https://github.com/gabearro/cps-irc-bouncer@#v1.0.1
 ```
 
 ## Build the daemon
@@ -118,7 +118,11 @@ paths in the plist before installing it.
 ```sh
 nimble install -d -y
 nimble test
+nimble testMms
 ```
+
+The library supports ARC, ORC, and AtomicARC. `nimble testMms` runs the
+same supported surface under all three memory managers.
 
 Tests cover framing, buffer persistence, state reduction, replay, and a local
 end-to-end bouncer/client connection.

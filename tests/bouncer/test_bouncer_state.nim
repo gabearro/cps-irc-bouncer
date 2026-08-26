@@ -285,8 +285,12 @@ block testCtcpOther:
     ctcpTarget: "me", ctcpCommand: "VERSION", ctcpArgs: "",
     ctcpPrefix: IrcPrefix())
   let msgs = processEvent(server, evt)
-  assert msgs.len == 0  # Non-ACTION CTCP is not buffered
-  echo "PASS: non-ACTION CTCP not buffered"
+  assert msgs.len == 1
+  assert msgs[0].kind == "ctcp"
+  assert msgs[0].source == "nick"
+  assert msgs[0].target == "me"
+  assert msgs[0].text == "VERSION"
+  echo "PASS: non-ACTION CTCP creates buffered message"
 
 # ============================================================
 # Away

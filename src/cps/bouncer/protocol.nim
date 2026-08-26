@@ -164,6 +164,11 @@ proc channelStateToJson*(cs: ChannelState): JsonNode =
     users[nick] = newJString(prefix)
   result["users"] = users
   result["modes"] = newJString(cs.modes)
+  result["detached"] = newJBool(cs.detachState == cdsDetached)
+  result["relayDetached"] = newJString(cs.detachPolicy.relayDetached)
+  result["reattachOn"] = newJString(cs.detachPolicy.reattachOn)
+  result["detachAfter"] = newJInt(cs.detachPolicy.detachAfter)
+  result["detachOn"] = newJString(cs.detachPolicy.detachOn)
 
 proc jsonToChannelState(node: JsonNode): ChannelState =
   result.name = node.getOrDefault("name").getStr()
@@ -171,6 +176,15 @@ proc jsonToChannelState(node: JsonNode): ChannelState =
   result.topicSetBy = node.getOrDefault("topicSetBy").getStr()
   result.topicSetAt = node.getOrDefault("topicSetAt").getStr()
   result.modes = node.getOrDefault("modes").getStr()
+  result.detachState =
+    if node.getOrDefault("detached").getBool(false): cdsDetached
+    else: cdsAttached
+  result.detachPolicy = DetachPolicy(
+    relayDetached: node.getOrDefault("relayDetached").getStr("message"),
+    reattachOn: node.getOrDefault("reattachOn").getStr("message"),
+    detachAfter: node.getOrDefault("detachAfter").getInt(0),
+    detachOn: node.getOrDefault("detachOn").getStr("none"),
+  )
   result.users = initTable[string, string]()
   let usersNode = node.getOrDefault("users")
   if usersNode != nil and usersNode.kind == JObject:

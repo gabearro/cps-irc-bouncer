@@ -233,17 +233,69 @@ proc processEvent*(server: ServerState, evt: IrcEvent): seq[BufferedMessage] =
           server.channels[key].topicSetAt = evt.numParams[3]
 
     else:
-      discard  # Don't buffer other numerics
+      # Preserve command replies (WHOIS, LIST, MOTD, errors, etc.) in the
+      # server console so attached clients remain full IRC clients.
+      result.add(makeBufferedMessage(server, "numeric", evt.numPrefix.raw, "",
+        $evt.numCode & " " & evt.numParams.join(" ")))
 
   of iekCtcp:
     if evt.ctcpCommand == "ACTION":
       result.add(makeBufferedMessage(server, "action",
         evt.ctcpSource, evt.ctcpTarget, evt.ctcpArgs,
         prefix = evt.ctcpPrefix.raw))
+    else:
+      result.add(makeBufferedMessage(server, "ctcp",
+        evt.ctcpSource, evt.ctcpTarget,
+        evt.ctcpCommand & (if evt.ctcpArgs.len > 0: " " & evt.ctcpArgs else: ""),
+        prefix = evt.ctcpPrefix.raw))
+
+  of iekDccSend:
+    # A compact, durable offer record. The HTTP control plane turns this into
+    # a managed download and keeps the IRC socket owned by the bouncer.
+    result.add(makeBufferedMessage(server, "dcc", evt.dccSource, "",
+      evt.dccInfo.filename & "\t" & $evt.dccInfo.ip & "\t" &
+      $evt.dccInfo.port & "\t" & $evt.dccInfo.filesize & "\t" & evt.dccInfo.token))
+
+  of iekDccChat, iekDccAccept, iekDccResume:
+    result.add(makeBufferedMessage(server, "dcc-control", evt.dccSource, "",
+      evt.dccInfo.kind & " " & evt.dccInfo.filename & " " & $evt.dccInfo.port))
 
   of iekAway:
     if evt.awayNick == server.currentNick:
       server.isAway = evt.awayMessage.len > 0
+    result.add(makeBufferedMessage(server, "away", evt.awayNick, "", evt.awayMessage))
+
+  of iekInvite:
+    result.add(makeBufferedMessage(server, "invite", evt.inviteNick,
+      evt.inviteChannel, "invited you to " & evt.inviteChannel))
+
+  of iekChghost:
+    result.add(makeBufferedMessage(server, "chghost", evt.chghostNick, "",
+      evt.chghostNewUser & "@" & evt.chghostNewHost))
+
+  of iekSetname:
+    result.add(makeBufferedMessage(server, "setname", evt.setnameNick, "",
+      evt.setnameRealname))
+
+  of iekAccount:
+    result.add(makeBufferedMessage(server, "account", evt.accountNick, "",
+      evt.accountName))
+
+  of iekStandardReply:
+    result.add(makeBufferedMessage(server, evt.srLevel.toLowerAscii(),
+      evt.srCommand, "", evt.srCode & " " & evt.srDescription))
+
+  of iekChannelRename:
+    let oldKey = chanKey(evt.renameOld)
+    let newKey = chanKey(evt.renameNew)
+    if oldKey in server.channels:
+      var channel = server.channels[oldKey]
+      server.channels.del(oldKey)
+      channel.name = evt.renameNew
+      server.channels[newKey] = channel
+    result.add(makeBufferedMessage(server, "rename", "", evt.renameNew,
+      evt.renameOld & " → " & evt.renameNew &
+      (if evt.renameReason.len > 0: " — " & evt.renameReason else: "")))
 
   else:
     discard  # Other events don't update state or produce buffered messages
