@@ -1,5 +1,5 @@
 version = "1.0.1"
-author = "Gabriel Arroyo"
+author = "Gabriel Arrouye"
 description = "Persistent IRC bouncer built on the CPS Nim runtime."
 license = "MIT"
 srcDir = "src"
