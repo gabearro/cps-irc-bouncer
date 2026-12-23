@@ -14,6 +14,7 @@ task test, "Run the project test suite":
   exec "nim c -r tests/bouncer/test_bouncer_buffer.nim"
   exec "nim c -r tests/bouncer/test_bouncer_state.nim"
   exec "nim c -r tests/bouncer/test_bouncer_integration.nim"
+  exec "nim c -r tests/bouncer/test_bouncer_e2e.nim"
 
 task testMms, "Run the bouncer under ARC, ORC, and AtomicARC":
   for mm in ["arc", "orc", "atomicArc"]:
@@ -21,3 +22,4 @@ task testMms, "Run the bouncer under ARC, ORC, and AtomicARC":
     exec "nim c -r --threads:on --mm:" & mm & " tests/bouncer/test_bouncer_buffer.nim"
     exec "nim c -r --threads:on --mm:" & mm & " tests/bouncer/test_bouncer_state.nim"
     exec "nim c -r --threads:on --mm:" & mm & " tests/bouncer/test_bouncer_integration.nim"
+    exec "nim c -r --threads:on --mm:" & mm & " tests/bouncer/test_bouncer_e2e.nim"

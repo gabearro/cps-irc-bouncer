@@ -60,6 +60,10 @@ block testWrapAround:
   assert all[0].id == 3
   assert all[1].id == 4
   assert all[2].id == 5
+  assert rb.getMessagesSince(0, 0).len == 0
+  assert rb.getMessagesSince(5).len == 0
+  let recent = rb.getRecentMessages(2)
+  assert recent.len == 2 and recent[0].id == 4 and recent[1].id == 5
   echo "PASS: ring buffer wraps around"
 
 block testGetSince:
@@ -198,7 +202,9 @@ block testIncrementalFlush:
   echo "PASS: incremental flush"
 
 block testLoadNonexistent:
-  let loaded = loadFromDisk("/tmp/nonexistent_dir_xyz", "s", "#c", 10)
+  let tmpDir = getTempDir() / ("cps_bouncer_missing_" & $epochTime())
+  let loaded = loadFromDisk(tmpDir, "s", "#c", 10)
+  removeDir(tmpDir)
   assert loaded.len == 0
   echo "PASS: load from nonexistent path"
 

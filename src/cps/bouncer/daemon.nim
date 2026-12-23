@@ -4,6 +4,7 @@
 ## consumes events, manages client connections, and handles graceful shutdown.
 
 import std/[tables, json, os, strutils, times]
+from std/posix import Stat, stat, S_ISSOCK
 import cps/runtime
 import cps/transform
 import cps/eventloop
@@ -150,44 +151,36 @@ proc saveDefaultConfig*(path: string) =
 # Table iteration helpers (CPS procs can't iterate Tables directly)
 # ============================================================
 
+const IdCheckpoint = "last-message-id"
+
+proc saveMessageId(bouncer: Bouncer) =
+  # Private conversations and manually joined channels are not all reopened
+  # at startup. Save the largest ID without scanning every old JSONL file.
+  if bouncer.nextMsgId <= bouncer.savedMsgId or bouncer.config.logDir.len == 0: return
+  let path = bouncer.config.logDir / IdCheckpoint
+  writeFile(path & ".tmp", $bouncer.nextMsgId)
+  moveFile(path & ".tmp", path)
+  bouncer.savedMsgId = bouncer.nextMsgId
+
+proc restoreServer(bouncer: Bouncer, sc: BouncerServerConfig,
+                   config: BouncerConfig): ServerState =
+  ## The empty target holds console events even without any autojoins.
+  ## Seed the ID counter from every restored buffer before accepting traffic.
+  result = ServerState(name: sc.name, client: newIrcClient(toIrcClientConfig(sc)),
+    currentNick: sc.nick, isupport: newISupport(), lagMs: -1)
+  bouncer.servers[sc.name] = result
+  for target in @[""] & sc.autoJoinChannels:
+    let key = bufferKey(sc.name, target)
+    if key notin bouncer.buffers:
+      bouncer.buffers[key] = loadFromDisk(config.logDir, sc.name, target,
+                                         config.bufferSize)
+    bouncer.nextMsgId = max(bouncer.nextMsgId, bouncer.buffers[key].newestId())
+  result.nextMsgId = bouncer.nextMsgId
+
 proc initServersFromConfig*(bouncer: Bouncer, config: BouncerConfig) =
   ## Initialize server state and load buffers from config (non-CPS).
   for sc in config.servers:
-    let ircConfig = toIrcClientConfig(sc)
-    let ircClient = newIrcClient(ircConfig)
-    let server = ServerState(
-      name: sc.name,
-      client: ircClient,
-      channels: initTable[string, ChannelState](),
-      currentNick: sc.nick,
-      enabledCaps: @[],
-      isupport: newISupport(),
-      lagMs: -1,
-      connected: false,
-      nextMsgId: bouncer.nextMsgId,
-    )
-    bouncer.servers[sc.name] = server
-
-    # Server-wide events (including DCC offers) use the empty target. Restore
-    # that buffer as well as channel history so restarts do not lose pending
-    # file offers and other control-plane events.
-    let serverKey = bufferKey(sc.name, "")
-    bouncer.buffers[serverKey] = loadFromDisk(config.logDir, sc.name, "",
-                                               config.bufferSize)
-    let newestServerEvent = bouncer.buffers[serverKey].newestId()
-    if newestServerEvent > bouncer.nextMsgId:
-      bouncer.nextMsgId = newestServerEvent
-
-    # Load existing channel message buffers from disk.
-    for ch in sc.autoJoinChannels:
-      let key = bufferKey(sc.name, ch)
-      bouncer.buffers[key] = loadFromDisk(config.logDir, sc.name, ch,
-                                            config.bufferSize)
-      let newestLoaded = bouncer.buffers[key].newestId()
-      if newestLoaded > bouncer.nextMsgId:
-        bouncer.nextMsgId = newestLoaded
-      server.nextMsgId = bouncer.nextMsgId
-
+    discard restoreServer(bouncer, sc, config)
     echo "  Server '", sc.name, "': ", sc.host, ":", sc.port,
          if sc.useTls: " (TLS)" else: "", " -> ", sc.autoJoinChannels.join(", ")
 
@@ -209,24 +202,38 @@ proc consumeIrcEvent(bouncer: Bouncer, server: ServerState,
                      evt: IrcEvent): CpsVoidFuture {.cps.} =
   ## Process one event independently so a malformed line or failed client
   ## delivery cannot permanently stop a server's live event stream.
+  # Allocate IDs across networks before any broadcast can suspend this task.
+  server.nextMsgId = max(server.nextMsgId, bouncer.nextMsgId)
+  let hadEcho = capEchoMessage in server.enabledCaps
+  let priorMultiline = server.multiline
   let messages = processEvent(server, evt)
+  bouncer.nextMsgId = server.nextMsgId
 
   case evt.kind
-  of iekConnected:
-    await broadcastServerConnected(bouncer, server.name, server.currentNick)
+  of iekConnected, iekCap:
+    let hasEcho = capEchoMessage in server.enabledCaps
+    if evt.kind == iekConnected or
+        (server.connected and (hasEcho != hadEcho or server.multiline != priorMultiline)):
+      await broadcastServerConnected(bouncer, server.name, server.currentNick, hasEcho, server.multiline)
   of iekDisconnected:
     await broadcastServerDisconnected(bouncer, server.name, evt.reason)
   of iekNick:
-    if evt.nickOld == server.currentNick or evt.nickNew == server.currentNick:
+    if sameIrcName(evt.nickNew, server.currentNick, server.isupport.caseMappingOf):
       await broadcastNickChanged(bouncer, server.name, evt.nickOld, evt.nickNew)
+  of iekNumeric:
+    # NAMES arrives in chunks after JOIN. Publish once when the roster is complete.
+    if evt.numCode == 366 and evt.numParams.len >= 2:
+      let namesKey = server.trackedChannelKey(evt.numParams[1])
+      if namesKey in server.channels:
+        await broadcastChannelUpdate(bouncer, server.name, server.channels[namesKey])
   of iekTopic, iekMode:
     let chanName = if evt.kind == iekTopic: evt.topicChannel else: evt.modeTarget
-    let key = chanName.toLowerAscii()
+    let key = server.trackedChannelKey(chanName)
     if key in server.channels:
       await broadcastChannelUpdate(bouncer, server.name, server.channels[key])
   of iekJoin:
-    if evt.joinNick == server.currentNick:
-      let key = evt.joinChannel.toLowerAscii()
+    if sameIrcName(evt.joinNick, server.currentNick, server.isupport.caseMappingOf):
+      let key = server.trackedChannelKey(evt.joinChannel)
       if key in server.channels:
         await broadcastChannelUpdate(bouncer, server.name, server.channels[key])
   else:
@@ -235,7 +242,7 @@ proc consumeIrcEvent(bouncer: Bouncer, server: ServerState,
   let msgCount = messages.len
   for i in 0 ..< msgCount:
     let msg = messages[i]
-    let key = bufferKey(server.name, msg.target)
+    let key = bufferKey(server.name, server.trackedChannelKey(msg.target))
     if key notin bouncer.buffers:
       bouncer.buffers[key] = newMessageRingBuffer(bouncer.config.bufferSize)
     bouncer.buffers[key].push(msg)
@@ -244,20 +251,21 @@ proc consumeIrcEvent(bouncer: Bouncer, server: ServerState,
 proc consumeIrcEvents*(bouncer: Bouncer, server: ServerState): CpsVoidFuture {.cps.} =
   ## Read events from an IrcClient, preserving the consumer after isolated
   ## processing or client-delivery failures.
-  var streamOpen = true
-  while bouncer.running and streamOpen:
+  let client = server.client
+  while bouncer.running and server.client == client:
     var evt: IrcEvent
     try:
-      evt = await server.client.events.recv()
+      evt = await client.events.recv()
     except CatchableError as error:
-      if bouncer.running and server.name in bouncer.servers:
+      if bouncer.running and client.config.autoReconnect and server.name in bouncer.servers:
         echo "IRC event stream stopped for '", server.name, "': ", error.msg
-      streamOpen = false
-    if streamOpen:
-      try:
-        await consumeIrcEvent(bouncer, server, evt)
-      except CatchableError as error:
-        echo "Skipped IRC event for '", server.name, "': ", error.msg
+      return
+    if server.client != client or bouncer.servers.getOrDefault(server.name) != server:
+      return
+    try:
+      await consumeIrcEvent(bouncer, server, evt)
+    except CatchableError as error:
+      echo "Skipped IRC event for '", server.name, "': ", error.msg
 
 # ============================================================
 # Dynamic server management
@@ -266,16 +274,12 @@ proc consumeIrcEvents*(bouncer: Bouncer, server: ServerState): CpsVoidFuture {.c
 proc broadcastServerAdded(bouncer: Bouncer, name: string): CpsVoidFuture {.cps.} =
   let bmsg = BouncerMsg(kind: bmkServerAdded, saServer: name)
   let line = bmsg.toJsonLine() & "\n"
-  let clientCount = bouncer.clients.len
-  for bsai in 0 ..< clientCount:
-    await sendLineRaw(bouncer.clients[bsai], line)
+  await broadcastLine(bouncer, line)
 
 proc broadcastServerRemoved(bouncer: Bouncer, name: string): CpsVoidFuture {.cps.} =
   let bmsg = BouncerMsg(kind: bmkServerRemoved, srServer: name)
   let line = bmsg.toJsonLine() & "\n"
-  let clientCount = bouncer.clients.len
-  for bsri in 0 ..< clientCount:
-    await sendLineRaw(bouncer.clients[bsri], line)
+  await broadcastLine(bouncer, line)
 
 proc addServer*(bouncer: Bouncer, sc: BouncerServerConfig): CpsVoidFuture {.cps.} =
   ## Create ServerState, start IRC client + event consumer.
@@ -289,51 +293,13 @@ proc addServer*(bouncer: Bouncer, sc: BouncerServerConfig): CpsVoidFuture {.cps.
   if not found:
     bouncer.config.servers.add(sc)
 
-  let ircConfig = toIrcClientConfig(sc)
-  let ircClient = newIrcClient(ircConfig)
-  let srv = ServerState(
-    name: sc.name,
-    client: ircClient,
-    channels: initTable[string, ChannelState](),
-    currentNick: sc.nick,
-    enabledCaps: @[],
-    isupport: newISupport(),
-    lagMs: -1,
-    connected: false,
-    nextMsgId: bouncer.nextMsgId,
-  )
-  bouncer.servers[sc.name] = srv
-
-  # Load the server-wide buffer before channel buffers. DCC offers and
-  # numerics have an empty target and are persisted here.
-  let serverKey = bufferKey(sc.name, "")
-  if serverKey notin bouncer.buffers:
-    bouncer.buffers[serverKey] = loadFromDisk(bouncer.config.logDir, sc.name, "",
-                                               bouncer.config.bufferSize)
-    let newestServerEvent = bouncer.buffers[serverKey].newestId()
-    if newestServerEvent > bouncer.nextMsgId:
-      bouncer.nextMsgId = newestServerEvent
-    srv.nextMsgId = bouncer.nextMsgId
-
-  # Load existing channel buffers.
-  let ajcCount = sc.autoJoinChannels.len
-  for aji in 0 ..< ajcCount:
-    let ch = sc.autoJoinChannels[aji]
-    let bKey = bufferKey(sc.name, ch)
-    if bKey notin bouncer.buffers:
-      bouncer.buffers[bKey] = loadFromDisk(bouncer.config.logDir, sc.name, ch,
-                                            bouncer.config.bufferSize)
-      let newestLoaded = bouncer.buffers[bKey].newestId()
-      if newestLoaded > bouncer.nextMsgId:
-        bouncer.nextMsgId = newestLoaded
-      srv.nextMsgId = bouncer.nextMsgId
-
-  # Start IRC client and event consumer
-  bouncer.serverGroup.spawn(ircClient.run(), "irc:" & sc.name)
-  bouncer.serverGroup.spawn(consumeIrcEvents(bouncer, srv), "events:" & sc.name)
-
-  # Notify clients
+  let srv = restoreServer(bouncer, sc, bouncer.config)
+  # A fast upstream can finish connecting before the first broadcast drains.
+  # Clients need to know about this network before receiving its events.
   await broadcastServerAdded(bouncer, sc.name)
+  if bouncer.servers.getOrDefault(sc.name) != srv: return
+  bouncer.serverGroup.spawn(srv.client.run(), "irc:" & sc.name)
+  bouncer.serverGroup.spawn(consumeIrcEvents(bouncer, srv), "events:" & sc.name)
   echo "  Added server '", sc.name, "': ", sc.host, ":", sc.port
 
 proc removeServer*(bouncer: Bouncer, name: string): CpsVoidFuture {.cps.} =
@@ -372,54 +338,52 @@ proc removeServer*(bouncer: Bouncer, name: string): CpsVoidFuture {.cps.} =
         bouncer.buffers[rkey].flushToDisk(bouncer.config.logDir, rparts[0], rparts[1])
       bouncer.buffers.del(rkey)
 
+  bouncer.saveMessageId()
   # Notify clients
   await broadcastServerRemoved(bouncer, name)
   echo "  Removed server '", name, "'"
 
 proc reconnectServer*(bouncer: Bouncer, name: string): CpsVoidFuture {.cps.} =
-  ## Reconnect a disconnected server by removing and re-adding it.
-  if name notin bouncer.servers:
-    return
-  # Find the config
-  var rsc: BouncerServerConfig
-  var rfound = false
-  let rcCount = bouncer.config.servers.len
-  for rci in 0 ..< rcCount:
-    if bouncer.config.servers[rci].name == name:
-      rsc = bouncer.config.servers[rci]
-      rfound = true
+  ## Replace only the upstream connection. A remove/add pair would cause
+  ## clients to delete local history, drafts and selections during reconnect.
+  let server = bouncer.servers.getOrDefault(name)
+  if server == nil: return
+  let previous = server.client
+  await previous.disconnect()
+  previous.events.close()
+  if bouncer.servers.getOrDefault(name) != server or server.client != previous: return
+  if server.connected:
+    await consumeIrcEvent(bouncer, server,
+      IrcEvent(kind: iekDisconnected, reason: "Reconnecting"))
+  if bouncer.servers.getOrDefault(name) != server or server.client != previous: return
+  for i in 0 ..< bouncer.config.servers.len:
+    if bouncer.config.servers[i].name == name:
+      var config = toIrcClientConfig(bouncer.config.servers[i])
+      config.autoJoinChannels = previous.config.autoJoinChannels
+      server.client = newIrcClient(config)
+      bouncer.serverGroup.spawn(server.client.run(), "irc:" & name)
+      bouncer.serverGroup.spawn(consumeIrcEvents(bouncer, server), "events:" & name)
       break
-  if not rfound:
-    return
-  await removeServer(bouncer, name)
-  await addServer(bouncer, rsc)
 
 # ============================================================
 # Periodic flush
 # ============================================================
 
-proc periodicFlush*(bouncer: Bouncer): CpsVoidFuture {.cps.} =
-  ## Periodically flush all message buffers to disk.
-  while bouncer.running:
-    await sleepOrSignal(bouncer.config.flushIntervalMs, bouncer.stopSignal)
-    if not bouncer.running:
-      break
-    # Collect keys first (can't iterate Tables in CPS procs)
-    let keys = getBufferKeys(bouncer)
-    let keyCount = keys.len
-    for i in 0 ..< keyCount:
-      let key = keys[i]
-      if key in bouncer.buffers:
-        let parts = key.split(":", 1)
-        if parts.len == 2:
-          bouncer.buffers[key].flushToDisk(bouncer.config.logDir, parts[0], parts[1])
-
 proc flushAll*(bouncer: Bouncer) =
-  ## Synchronously flush all buffers to disk (for shutdown).
+  ## Synchronously flush all buffers and the global cursor.
   for key, rb in bouncer.buffers:
     let parts = key.split(":", 1)
     if parts.len == 2:
       rb.flushToDisk(bouncer.config.logDir, parts[0], parts[1])
+      bouncer.nextMsgId = max(bouncer.nextMsgId, rb.lastFlushedId)
+  bouncer.saveMessageId()
+
+proc periodicFlush*(bouncer: Bouncer): CpsVoidFuture {.cps.} =
+  ## Periodically flush all message buffers to disk.
+  while bouncer.running:
+    await sleepOrSignal(bouncer.config.flushIntervalMs, bouncer.stopSignal)
+    if bouncer.running:
+      bouncer.flushAll()
 
 # ============================================================
 # Detach timer check
@@ -458,9 +422,7 @@ proc checkDetachTimers*(bouncer: Bouncer): CpsVoidFuture {.cps.} =
               let bmsg = BouncerMsg(kind: bmkChannelDetach,
                 cdServer: serverName, cdChannel: ch.name)
               let line = bmsg.toJsonLine() & "\n"
-              let clientCount = bouncer.clients.len
-              for ci in 0 ..< clientCount:
-                await sendLineRaw(bouncer.clients[ci], line)
+              await broadcastLine(bouncer, line)
 
 # ============================================================
 # Main daemon
@@ -481,6 +443,13 @@ proc newBouncer*(config: BouncerConfig, configPath: string = ""): Bouncer =
     nextMsgId: 0,
   )
   result.resetStopSignal()
+  let checkpoint = config.logDir / IdCheckpoint
+  if config.logDir.len > 0 and fileExists(checkpoint):
+    try:
+      result.savedMsgId = max(0'i64, parseBiggestInt(readFile(checkpoint).strip()))
+      result.nextMsgId = result.savedMsgId
+    except ValueError:
+      discard  # Fall back to the newest messages in the restored buffers.
   # Set daemon callback procs (used by server.nim BouncerServ commands)
   result.onAddServer = proc(bouncer: Bouncer, sc: BouncerServerConfig): CpsVoidFuture =
     addServer(bouncer, sc)
@@ -591,8 +560,9 @@ proc startBouncer*(configPath: string): CpsVoidFuture {.cps.} =
 proc discoverBouncer*(): string =
   ## Check if a bouncer socket exists at the well-known path.
   ## Returns the socket path if found, empty string otherwise.
-  let path = getHomeDir() & ".config/cps-bouncer/bouncer.sock"
-  if fileExists(path):
+  # fileExists only recognizes regular files. Check the socket type
+  # without opening an extra client connection during discovery.
+  let path = defaultBouncerConfig().socketPath
+  var info: Stat
+  if stat(path.cstring, info) == 0 and S_ISSOCK(info.st_mode):
     result = path
-  else:
-    result = ""

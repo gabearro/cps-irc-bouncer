@@ -2,7 +2,8 @@
 ##
 ## Tests IrcEvent processing for channel/user/topic state management.
 
-import std/[tables, strutils]
+import std/[tables, strutils, options]
+import cps/bouncer/bridge
 import cps/irc/protocol
 import cps/bouncer/types
 import cps/bouncer/state
@@ -344,5 +345,96 @@ block testIdMonotonic:
   for i in 1 ..< ids.len:
     assert ids[i] > ids[i-1]
   echo "PASS: message IDs are monotonically increasing"
+
+block testNetworkNickAndRosterRefresh:
+  let server = newTestServer()
+  server.client = newIrcClient("127.0.0.1", 1, "me_")
+  server.client.enabledCaps = @[capEchoMessage]
+  discard processEvent(server, IrcEvent(kind: iekConnected))
+  doAssert server.currentNick == "me_" and capEchoMessage in server.enabledCaps
+  discard processEvent(server, IrcEvent(kind: iekJoin, joinNick: "ME_", joinChannel: "#Room"))
+  discard processEvent(server, IrcEvent(kind: iekJoin, joinNick: "old", joinChannel: "#room"))
+  discard processEvent(server, IrcEvent(kind: iekNumeric, numCode: 353,
+    numParams: @["me_", "=", "#room", "@+Alice!a@host me_!m@host"]))
+  discard processEvent(server, IrcEvent(kind: iekJoin, joinNick: "late", joinChannel: "#room"))
+  discard processEvent(server, IrcEvent(kind: iekNumeric, numCode: 353,
+    numParams: @["me_", "=", "#room", "+Bob!b@host"]))
+  discard processEvent(server, IrcEvent(kind: iekNumeric, numCode: 366,
+    numParams: @["me_", "#room", "End of NAMES"]))
+  doAssert server.channels["#room"].users ==
+    {"me_": "", "Alice": "@+", "Bob": "+", "late": ""}.toTable
+  discard processEvent(server, IrcEvent(kind: iekMode, modeTarget: "#room",
+    modeChanges: "+l-o", modeParams: @["10", "ALICE"]))
+  doAssert server.channels["#room"].users["Alice"] == "+"
+  discard processEvent(server, IrcEvent(kind: iekQuit, quitNick: "bob"))
+  doAssert "Bob" notin server.channels["#room"].users
+  let snapshot = channelStateToIrcEvents("me_", @[server.channels["#room"]])
+  doAssert snapshot[1].numParams[0 .. 2] == @["me_", "=", "#Room"]
+  doAssert snapshot[2].numParams[0 .. 1] == @["me_", "#Room"]
+  discard processEvent(server, IrcEvent(kind: iekJoin, joinNick: "me_", joinChannel: "#ROOM"))
+  doAssert server.client.config.autoJoinChannels == @["#Room"]
+  discard processEvent(server, IrcEvent(kind: iekPart, partNick: "Me_", partChannel: "#room"))
+  doAssert server.client.config.autoJoinChannels.len == 0
+  discard processEvent(server, IrcEvent(kind: iekDisconnected))
+  doAssert server.enabledCaps.len == 0 and server.rosters.len == 0
+  echo "PASS: accepted nick and split NAMES with masks, mode changes and quits"
+
+block testNativeEvents:
+  let server = newTestServer()
+  let input = IrcEvent(kind: iekNumeric, numCode: 311, numPrefix: parsePrefix("irc.local"),
+    numParams: @["me", "alice", "u", "host", "*", "Alice Example"],
+    msgTime: "2026-03-25T01:02:03.456Z")
+  let message = parseBouncerMsg(buildBouncerLine(BouncerMsg(kind: bmkMessage,
+    msgServer: server.name, msgData: processEvent(server, input)[0]))).msgData
+  let output = bouncerMsgToIrcEvent(message, server.name).get()
+  doAssert output.numCode == input.numCode and output.numParams == input.numParams
+  doAssert output.msgTime == input.msgTime and output.numPrefix.raw == input.numPrefix.raw
+  doAssert bouncerMsgToIrcEvent(message, server.name, true).isNone
+  let offer = IrcEvent(kind: iekDccSend, dccSource: "Alice", dccInfo: DccInfo(
+    kind: "SEND", filename: "example file.mp3", ip: 2130706433, port: 4321,
+    filesize: 5000000000'i64, token: "123"))
+  let record = parseBouncerMsg(buildBouncerLine(BouncerMsg(kind: bmkMessage,
+    msgServer: server.name, msgData: processEvent(server, offer)[0]))).msgData
+  let decoded = bouncerMsgToIrcEvent(record, server.name).get()
+  doAssert decoded.kind == iekDccSend and decoded.dccInfo == offer.dccInfo
+  doAssert bouncerMsgToIrcEvent(record, server.name, true).isNone
+  let chat = IrcEvent(kind: iekDccChat, dccSource: "Archive", dccInfo: DccInfo(
+    kind: "CHAT", filename: "chat", ip: 2130706433, port: 4321, filesize: -1))
+  let invitation = parseBouncerMsg(buildBouncerLine(BouncerMsg(kind: bmkMessage,
+    msgServer: server.name, msgData: processEvent(server, chat)[0]))).msgData
+  let live = bouncerMsgToIrcEvent(invitation, server.name).get()
+  doAssert live.kind == iekDccChat and live.dccInfo == chat.dccInfo and live.dccSource == "Archive"
+  doAssert bouncerMsgToIrcEvent(invitation, server.name, true).isNone
+  for bad in ["missing", "0\t1234", "4294967296\t1234", "2130706433\t65536"]:
+    doAssert bouncerMsgToIrcEvent(BufferedMessage(kind: "dcc-chat", source: "bot", text: bad), server.name).isNone
+  for bad in ["missing", "file\t0\t0\t1", "file\t4294967296\t1234\t1"]:
+    doAssert bouncerMsgToIrcEvent(BufferedMessage(kind: "dcc", text: bad), server.name).isNone
+  echo "PASS: server time, WHOIS and live DCC conversion"
+
+block networkRules:
+  let server = newTestServer(nick = "me[1]")
+  discard server.processEvent(IrcEvent(kind: iekNumeric, numCode: 5, numParams: @[
+    "me[1]", "CASEMAPPING=rfc1459", "PREFIX=(Yov)!@+", "CHANMODES=X,k,l,im",
+    "STATUSMSG=@", "are supported"]))
+  discard server.processEvent(IrcEvent(kind: iekJoin, joinChannel: "#chat[1]", joinNick: "ME{1}"))
+  discard server.processEvent(IrcEvent(kind: iekNumeric, numCode: 353,
+    numParams: @["me[1]", "=", "#CHAT{1}", "!+Ada[X]!user@host Bob me[1]"]))
+  discard server.processEvent(IrcEvent(kind: iekNumeric, numCode: 366,
+    numParams: @["me[1]", "#chat{1}", "done"]))
+  let key = server.trackedChannelKey("#CHAT{1}")
+  doAssert server.channels[key].users["Ada[X]"] == "!+"
+  discard server.processEvent(IrcEvent(kind: iekMode, modeTarget: "#chat{1}",
+    modeChanges: "+X-Y+o", modeParams: @["mask", "ada{x}", "bob"]))
+  doAssert server.channels[key].users["Ada[X]"] == "+"
+  doAssert server.channels[key].users["Bob"] == "@"
+  let live = server.processEvent(IrcEvent(kind: iekPrivMsg, pmSource: "Ada[X]",
+    pmTarget: "@#chat[1]", pmText: "live"))
+  doAssert live.len == 1 and live[0].target == "#chat[1]"
+  doAssert server.processEvent(IrcEvent(kind: iekPrivMsg, pmSource: "Ada[X]",
+    pmTarget: "#chat[1]", pmText: "old", historyTarget: "#chat[1]")).len == 0
+  let msg = BouncerMsg(kind: bmkServerState, ssServer: "local", ssNick: "me[1]",
+    ssRules: @["CASEMAPPING=rfc1459", "STATUSMSG=@", "PREFIX=(Yov)!@+"])
+  doAssert parseBouncerMsg(msg.toJsonLine()).ssRules == msg.ssRules
+  echo "PASS: server rules, status targets and history isolation"
 
 echo "\nAll bouncer state tests passed!"

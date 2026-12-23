@@ -10,7 +10,7 @@
 ## The bridge provides:
 ## - bouncerMsgToIrcEvent: Convert a bouncer message to an IrcEvent
 ## - channelStateToIrcEvents: Synthesize IrcEvents from bouncer channel state
-## - sendBouncerLine: Write a BouncerMsg as JSON to a stream (non-CPS helper)
+## - buildBouncerLine: Encode a BouncerMsg as JSON with a trailing newline
 ## - discoverBouncer: Re-exported from daemon.nim
 
 import std/[options, tables, strutils]
@@ -20,6 +20,7 @@ import ./protocol
 
 export protocol.BouncerMsg, protocol.BouncerMsgKind
 export protocol.parseBouncerMsg, protocol.toJsonLine
+export protocol.CommandRoute, protocol.upstreamRoute
 export types.ChannelState, types.BufferedMessage
 
 # Re-export discoverBouncer from daemon
@@ -30,9 +31,14 @@ export daemon.discoverBouncer
 # BufferedMessage -> IrcEvent conversion
 # ============================================================
 
-proc bouncerMsgToIrcEvent*(data: BufferedMessage, serverName: string): Option[IrcEvent] =
+proc bouncerMsgToIrcEvent*(data: BufferedMessage, serverName: string,
+                           replay = false): Option[IrcEvent] =
   ## Convert a bouncer BufferedMessage to an IrcEvent.
-  ## Returns none for message kinds that don't map to IrcEvent (e.g. "system" without a target).
+  ## Returns none for unsupported records or historical state changes.
+  # The initial snapshot already reflects joins, kicks, modes and nick changes.
+  # Native clients feed events directly into their live state machines.
+  if replay and data.kind notin ["privmsg", "notice", "action", "system"]:
+    return none(IrcEvent)
   let prefix = parsePrefix(data.prefix)
 
   case data.kind
@@ -69,10 +75,14 @@ proc bouncerMsgToIrcEvent*(data: BufferedMessage, serverName: string): Option[Ir
       nickOld: data.source,
       nickNew: data.text))
   of "kick":
-    # kick: source = kicker, target = channel, text = "kicked_nick reason"
+    # The archive stores the human-readable reason followed by the target.
+    let marker = data.text.rfind(" (kicked ")
+    let annotated = marker >= 0 and data.text.endsWith(")")
     let kickParts = data.text.split(' ', 1)
-    let kickedNick = if kickParts.len > 0: kickParts[0] else: ""
-    let kickReason = if kickParts.len > 1: kickParts[1] else: ""
+    let kickedNick = if annotated: data.text[marker + 9 ..< data.text.high] else: kickParts[0]
+    let kickReason = if annotated: data.text[0 ..< marker]
+                     elif kickParts.len > 1: kickParts[1]
+                     else: ""
     result = some(IrcEvent(kind: iekKick,
       kickChannel: data.target,
       kickNick: kickedNick,
@@ -101,6 +111,41 @@ proc bouncerMsgToIrcEvent*(data: BufferedMessage, serverName: string): Option[Ir
       ctcpCommand: "ACTION",
       ctcpArgs: data.text,
       ctcpPrefix: prefix))
+  of "dcc-chat":
+    let fields = data.text.split('\t')
+    if fields.len != 2 or data.source.len == 0: return none(IrcEvent)
+    try:
+      let ip = parseBiggestUInt(fields[0])
+      let port = parseInt(fields[1])
+      if ip notin 1'u64 .. uint32.high.uint64 or port notin 1 .. 65535: return none(IrcEvent)
+      result = some(IrcEvent(kind: iekDccChat, dccSource: data.source,
+        dccInfo: DccInfo(kind: "CHAT", filename: "chat", ip: uint32(ip), port: port, filesize: -1)))
+    except ValueError:
+      return none(IrcEvent)
+  of "dcc":
+    # Only live, direct DCC SEND offers have a usable endpoint. The replay
+    # guard above excludes stale offers, including old reverse-DCC tokens.
+    let fields = data.text.split('\t')
+    if fields.len notin 4 .. 5 or fields[0].len == 0: return none(IrcEvent)
+    try:
+      let ip = parseBiggestUInt(fields[1])
+      let port = parseInt(fields[2])
+      let size = parseBiggestInt(fields[3])
+      if ip == 0 or ip > uint32.high.uint64 or port notin 1 .. 65535 or size < -1:
+        return none(IrcEvent)
+      result = some(IrcEvent(kind: iekDccSend, dccSource: data.source,
+        dccInfo: DccInfo(kind: "SEND", filename: fields[0], ip: uint32(ip),
+          port: port, filesize: size, token: if fields.len == 5: fields[4] else: "")))
+    except ValueError:
+      return none(IrcEvent)
+  of "numeric":
+    # Old bouncers only sent a flat text rendering. New ones also keep IRC
+    # parameter boundaries in raw, including trailing spaces in real names.
+    let numeric = parseIrcMessage(if data.raw.len > 0: data.raw else: data.text)
+    if numeric.command.len in 1 .. 3 and numeric.command.allCharsInSet(Digits):
+      result = some(IrcEvent(kind: iekNumeric,
+        numCode: parseInt(numeric.command), numParams: numeric.params,
+        numPrefix: parsePrefix(data.source)))
   of "system":
     # System messages become notices from the bouncer
     result = some(IrcEvent(kind: iekNotice,
@@ -110,6 +155,9 @@ proc bouncerMsgToIrcEvent*(data: BufferedMessage, serverName: string): Option[Ir
       pmPrefix: IrcPrefix(raw: "bouncer", nick: "bouncer")))
   else:
     result = none(IrcEvent)
+
+  if result.isSome:
+    result.get().msgTime = data.serverTime
 
 # ============================================================
 # ChannelState -> synthetic IrcEvents
@@ -142,10 +190,10 @@ proc channelStateToIrcEvents*(serverNick: string, channels: seq[ChannelState]): 
     if namesLine.len > 0:
       result.add(IrcEvent(kind: iekNumeric,
         numCode: 353,
-        numParams: @["=", ch.name, namesLine.join(" ")]))
+        numParams: @[serverNick, "=", ch.name, namesLine.join(" ")]))
       result.add(IrcEvent(kind: iekNumeric,
         numCode: 366,
-        numParams: @[ch.name, "End of /NAMES list."]))
+        numParams: @[serverNick, ch.name, "End of /NAMES list."]))
 
 # ============================================================
 # Send helper (non-CPS, synchronous for fire-and-forget commands)

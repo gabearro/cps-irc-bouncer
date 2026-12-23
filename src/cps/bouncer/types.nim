@@ -3,7 +3,7 @@
 ## All type definitions for the IRC bouncer: configuration, message buffering,
 ## channel state tracking, client sessions, and the main Bouncer object.
 
-import std/[tables, os, strutils]
+import std/[tables, sets, os, strutils]
 import cps/runtime
 import cps/irc/protocol
 import cps/irc/client
@@ -99,13 +99,22 @@ type
     detachPolicy*: DetachPolicy      ## Detach/reattach policy
     lastActivity*: float             ## Epoch time of last message (for detach-after)
 
+  RosterIndex* = object
+    ## Keep lookup data off the wire. The public channel table preserves
+    ## display casing while these keys are normalized for IRC comparisons.
+    displayNicks*: Table[string, string]
+    receivingNames*: bool
+    unmatched*: HashSet[string]
+
   ServerState* = ref object
     ## Per-server state held by the bouncer.
     name*: string                    ## Friendly server name
     client*: IrcClient               ## Upstream IRC client
     channels*: Table[string, ChannelState]  ## Tracked channels (lowercase key)
+    rosters*: Table[string, RosterIndex]
     currentNick*: string
     enabledCaps*: seq[string]
+    multiline*: MultilineLimits
     isupport*: ISupport
     lagMs*: int
     isAway*: bool
@@ -120,6 +129,7 @@ type
     ## A connected bouncer client (TUI, GUI, etc.).
     id*: int                         ## Session ID
     stream*: UnixStream
+    writer*: CpsVoidFuture       ## Serializes replay and live frames
     reader*: BufferedReader
     lastSeenIds*: Table[string, int64]  ## "server:channel" -> last seen msg ID
     lastDeliveredIds*: Table[string, int64]  ## "server:channel" -> last delivered msg ID (multi-client sync)
@@ -150,6 +160,7 @@ type
     stopSignal*: CpsVoidFuture                  ## Completed once during shutdown to wake sleepers
     nextClientId*: int
     nextMsgId*: int64                          ## Global monotonic message ID
+    savedMsgId*: int64                         ## Last ID checkpoint written alongside the logs
     # Callbacks set by daemon.nim for runtime management
     onAddServer*: AddServerProc
     onRemoveServer*: RemoveServerProc
@@ -199,6 +210,15 @@ proc toIrcClientConfig*(sc: BouncerServerConfig): IrcClientConfig =
 # ============================================================
 # Helpers
 # ============================================================
+
+proc trackedChannelKey*(server: ServerState, target: string): string =
+  ## Keep storage keys stable across reconnects and ISUPPORT changes.
+  result = target.toLowerAscii()
+  if result in server.channels: return
+  let mapping = server.isupport.caseMappingOf
+  if mapping == icmAscii or target.find({'[', ']', '{', '}', '\\', '|', '~', '^'}) < 0: return
+  for key in server.channels.keys:
+    if sameIrcName(key, target, mapping): return key
 
 proc bufferKey*(serverName, target: string): string =
   ## Create a buffer lookup key from server name and target.

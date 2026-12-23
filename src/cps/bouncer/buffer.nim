@@ -4,7 +4,7 @@
 ## Messages are stored in a fixed-size circular buffer in memory and
 ## periodically flushed to append-only JSONL files on disk.
 
-import std/[os, json, strutils, tables]
+import std/[os, json, strutils, tables, deques]
 import ./types
 import ./protocol
 
@@ -14,11 +14,12 @@ import ./protocol
 
 proc newMessageRingBuffer*(capacity: int): MessageRingBuffer =
   ## Create a new ring buffer with the given capacity.
+  let size = max(1, capacity)
   MessageRingBuffer(
-    buf: newSeq[BufferedMessage](capacity),
+    buf: newSeq[BufferedMessage](size),
     head: 0,
     count: 0,
-    capacity: capacity,
+    capacity: size,
     lastFlushedId: 0,
   )
 
@@ -49,27 +50,26 @@ proc oldestId*(rb: MessageRingBuffer): int64 =
   let startIdx = (rb.head - rb.count + rb.capacity) mod rb.capacity
   rb.buf[startIdx].id
 
+iterator messages*(rb: MessageRingBuffer): lent BufferedMessage =
+  let start = (rb.head - rb.count + rb.capacity) mod rb.capacity
+  for i in 0 ..< rb.count:
+    yield rb.buf[(start + i) mod rb.capacity]
+
 proc getAllMessages*(rb: MessageRingBuffer): seq[BufferedMessage] =
   ## Return all messages in chronological order.
   result = newSeqOfCap[BufferedMessage](rb.count)
-  let startIdx = (rb.head - rb.count + rb.capacity) mod rb.capacity
-  for i in 0 ..< rb.count:
-    let idx = (startIdx + i) mod rb.capacity
-    result.add(rb.buf[idx])
+  for msg in rb.messages:
+    result.add msg
 
 proc getMessagesSince*(rb: MessageRingBuffer, sinceId: int64,
                        limit: int = 500): seq[BufferedMessage] =
   ## Return messages with id > sinceId, up to limit.
+  if limit <= 0 or sinceId >= rb.newestId(): return
   result = newSeqOfCap[BufferedMessage](min(limit, rb.count))
-  let startIdx = (rb.head - rb.count + rb.capacity) mod rb.capacity
-  var found = 0
-  for i in 0 ..< rb.count:
-    let idx = (startIdx + i) mod rb.capacity
-    if rb.buf[idx].id > sinceId:
-      result.add(rb.buf[idx])
-      found += 1
-      if found >= limit:
-        break
+  for msg in rb.messages:
+    if msg.id > sinceId:
+      result.add msg
+      if result.len >= limit: break
 
 proc getRecentMessages*(rb: MessageRingBuffer,
                         limit: int = 500): seq[BufferedMessage] =
@@ -98,6 +98,7 @@ proc logFilePath*(logDir, serverName, target: string): string =
 
 proc flushToDisk*(rb: MessageRingBuffer, logDir, serverName, target: string) =
   ## Append new messages (since lastFlushedId) to the JSONL log file.
+  if rb.newestId() <= rb.lastFlushedId: return
   let path = logFilePath(logDir, serverName, target)
   let startIdx = (rb.head - rb.count + rb.capacity) mod rb.capacity
 
@@ -125,22 +126,16 @@ proc loadFromDisk*(logDir, serverName, target: string,
   if not fileExists(path):
     return
 
-  # Read all lines and take the last `capacity` ones
-  var allLines: seq[string] = @[]
-  let f = open(path, fmRead)
-  try:
-    var line: string
-    while f.readLine(line):
-      if line.len > 0:
-        allLines.add(line)
-  finally:
-    f.close()
-
-  # Take last `capacity` lines
-  let startLine = max(0, allLines.len - capacity)
-  for i in startLine ..< allLines.len:
+  # Retain only the requested tail of the append-only archive.
+  if capacity <= 0: return
+  var recent = initDeque[string]()
+  for line in lines(path):
+    if line.len > 0:
+      if recent.len == capacity: discard recent.popFirst()
+      recent.addLast(line)
+  for line in recent:
     try:
-      let msg = jsonToBufferedMessage(parseJson(allLines[i]))
+      let msg = jsonToBufferedMessage(parseJson(line))
       result.push(msg)
     except CatchableError:
       discard  # Skip malformed lines

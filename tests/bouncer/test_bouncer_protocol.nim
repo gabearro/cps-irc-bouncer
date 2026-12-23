@@ -2,7 +2,7 @@
 ##
 ## Tests roundtrip serialization/deserialization of all bouncer message types.
 
-import std/[json, tables, strutils]
+import std/[tables, strutils]
 import cps/bouncer/types
 import cps/bouncer/protocol
 
@@ -139,12 +139,16 @@ block testServerState:
   ch.users["@op"] = "@"
   ch.users["user"] = ""
   let msg = BouncerMsg(kind: bmkServerState,
-    ssServer: "libera", ssConnected: true, ssNick: "me",
+    ssServer: "libera", ssConnected: true, ssNick: "me", ssEchoMessage: true,
+    ssMultiline: MultilineLimits(enabled: true, maxBytes: 4096, maxLines: 10),
     ssChannels: @[ch])
   let rt = roundtrip(msg)
   assert rt.kind == bmkServerState
   assert rt.ssServer == "libera"
-  assert rt.ssConnected == true
+  assert rt.ssConnected == true and rt.ssEchoMessage
+  assert rt.ssMultiline == msg.ssMultiline
+  assert not roundtrip(BouncerMsg(kind: bmkServerState, ssServer: "old")).ssMultiline.enabled
+  assert not roundtrip(BouncerMsg(kind: bmkServerState, ssServer: "old")).ssEchoMessage
   assert rt.ssNick == "me"
   assert rt.ssChannels.len == 1
   assert rt.ssChannels[0].name == "#nim"
@@ -167,6 +171,10 @@ block testMessage:
   let rt = roundtrip(msg)
   assert rt.kind == bmkMessage
   assert rt.msgServer == "libera"
+  assert not rt.msgReplay
+  assert "replay" notin msg.toJsonLine()
+  assert roundtrip(BouncerMsg(kind: bmkMessage, msgServer: "libera",
+    msgData: bm, msgReplay: true)).msgReplay
   assert rt.msgData.id == 42
   assert rt.msgData.kind == "privmsg"
   assert rt.msgData.source == "nick"
@@ -176,10 +184,11 @@ block testMessage:
 
 block testReplayEnd:
   let msg = BouncerMsg(kind: bmkReplayEnd,
-    reServer: "libera", reChannel: "#nim", reNewestId: 100)
+    reServer: "libera", reChannel: "#nim", reNewestId: 100, reHasMore: true)
   let rt = roundtrip(msg)
   assert rt.kind == bmkReplayEnd
-  assert rt.reNewestId == 100
+  assert rt.reNewestId == 100 and rt.reHasMore
+  assert not roundtrip(BouncerMsg(kind: bmkReplayEnd, reServer: "old")).reHasMore
   echo "PASS: replay_end roundtrip"
 
 block testChannelUpdate:
@@ -194,10 +203,13 @@ block testChannelUpdate:
 
 block testServerConnected:
   let msg = BouncerMsg(kind: bmkServerConnected,
-    scServer: "libera", scNick: "me")
+    scServer: "libera", scNick: "me", scEchoMessage: true,
+    scMultiline: MultilineLimits(enabled: true, maxBytes: 1000))
   let rt = roundtrip(msg)
   assert rt.kind == bmkServerConnected
-  assert rt.scNick == "me"
+  assert rt.scNick == "me" and rt.scEchoMessage
+  assert rt.scMultiline == msg.scMultiline
+  assert not roundtrip(BouncerMsg(kind: bmkServerConnected, scServer: "old")).scEchoMessage
   echo "PASS: server_connected roundtrip"
 
 block testServerDisconnected:
@@ -218,10 +230,18 @@ block testNickChanged:
   echo "PASS: nick_changed roundtrip"
 
 block testError:
-  let msg = BouncerMsg(kind: bmkError, errText: "something went wrong")
+  let msg = BouncerMsg(kind: bmkError, errText: "something went wrong",
+    errServer: "local", errTarget: "#test", errCommand: "PRIVMSG")
   let rt = roundtrip(msg)
   assert rt.kind == bmkError
   assert rt.errText == "something went wrong"
+  assert rt.errTarget == "#test" and rt.errServer == "local" and rt.errCommand == "PRIVMSG"
+  let legacy = parseBouncerMsg("""{"type":"error","text":"old"}""")
+  assert legacy.errServer.len == 0 and legacy.errTarget.len == 0
+  let raw = BouncerMsg(kind: bmkRaw, rawServer: "local", rawLine: "NOTICE #test :payload")
+  assert raw.upstreamRoute == ("local", "NOTICE", "#test")
+  assert BouncerMsg(kind: bmkRaw, rawServer: "local", rawLine: "PASS :value").upstreamRoute ==
+    ("local", "IRC", "")
   echo "PASS: error roundtrip"
 
 # ============================================================

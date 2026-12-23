@@ -102,10 +102,21 @@ returns the default socket path used by client integration.
 
 ## Storage model
 
-Each channel/query uses a fixed-size in-memory ring buffer. Periodic flushes
-append JSONL records to disk, while separate state snapshots keep the IRC
-channel/user model recoverable. The daemon can therefore replay history without
-turning the live event path into a database query.
+Each channel or private conversation has a fixed-size ring buffer. Periodic
+flushes append JSONL records and save the largest message ID in
+`last-message-id`. Startup restores the server console and autojoined channel
+logs. The saved ID keeps new messages ahead of older private or manually
+joined channel records even when their logs stay closed.
+
+A replay request with a negative `sinceId` returns the newest window in
+chronological order. For forward pagination, start with a nonnegative ID and
+a positive `limit`. When `replay_end.hasMore` is true, use that page's
+`newestId` as the next `sinceId`. Each replay message carries `replay: true`.
+
+The optional `echoMessage` flag on `server_state` and `server_connected`
+indicates that the upstream server echoes sent messages. Clients can skip
+their local echo while the flag is true. Capability changes can update that
+flag on an already connected network.
 
 ## macOS service installation
 

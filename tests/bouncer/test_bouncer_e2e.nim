@@ -4,12 +4,14 @@
 ## channel detach/reattach, auto-away, message search, per-client delivery
 ## tracking, and config persistence — all over the Unix socket protocol.
 
-import std/[json, tables, os, strutils]
+import std/[tempfiles, json, tables, os, strutils]
 import cps/runtime
 import cps/transform
 import cps/eventloop
 import cps/io/streams
 import cps/io/unix
+import cps/io/tcp
+import cps/io/timeouts
 import cps/io/buffered
 import cps/bouncer/types
 import cps/bouncer/protocol
@@ -17,11 +19,17 @@ import cps/bouncer/buffer
 import cps/bouncer/server
 import cps/bouncer/daemon
 
-const
-  testSocketPath = "/tmp/cps-bouncer-e2e-test.sock"
-  testLogDir = "/tmp/cps-bouncer-e2e-logs/"
-  testConfigPath = "/tmp/cps-bouncer-e2e-config.json"
-  testPassword = "secret123"
+# Surface failed checks through the CPS test future instead of leaving
+# a callback unfinished when AssertionDefect escapes the event loop.
+onFailedAssert(message):
+  raise newException(ValueError, message)
+
+let
+  testDir = createTempDir("cps-bnc-", "")
+  testSocketPath = testDir / "test.sock"
+  testLogDir = testDir / "logs" & "/"
+  testConfigPath = testDir / "config.json"
+const testPassword = "secret123"
 
 proc cleanup() =
   discard tryRemoveFile(testSocketPath)
@@ -50,7 +58,7 @@ proc connectClient(password: string = testPassword,
   return TestClient(stream: stream, reader: reader)
 
 proc readMsg(tc: TestClient): CpsFuture[BouncerMsg] {.cps.} =
-  let line = await tc.reader.readLine("\n")
+  let line = await withTimeout(tc.reader.readLine("\n"), 3000)
   return parseBouncerMsg(line)
 
 proc sendMsg(tc: TestClient, msg: BouncerMsg): CpsVoidFuture {.cps.} =
@@ -120,7 +128,7 @@ proc testBouncerServHelp(bouncer: Bouncer): CpsVoidFuture {.cps.} =
   for i in 0 ..< 6:
     let msg = await readMsg(tc)
     assert msg.kind == bmkMessage
-    assert msg.msgData.source == "BouncerServ"
+    assert msg.msgData.source == "BouncerServ" and msg.msgServer == "testnet"
     assert msg.msgData.kind == "notice"
     helpLines.add(msg.msgData.text)
   echo "  Got ", helpLines.len, " help lines"
@@ -146,6 +154,145 @@ proc testBouncerServHelp(bouncer: Bouncer): CpsVoidFuture {.cps.} =
 # Test 3: Dynamic network management (create + delete)
 # ============================================================
 
+proc testLiveNetwork(tc: TestClient, listener: TcpListener): CpsVoidFuture {.cps.} =
+  ## Exercise the full IRC -> bouncer -> attached client path on loopback.
+  let upstream = await withTimeout(listener.accept(), 3000)
+  let reader = newBufferedReader(upstream.AsyncStream)
+  for i in 0 ..< 3:
+    let line = await withTimeout(reader.readLine("\r\n"), 3000)
+    doAssert line.len > 0
+  await upstream.write(":irc.test CAP * LS :echo-message server-time batch draft/multiline=max-bytes=2000,max-lines=5\r\n")
+  let request = await withTimeout(reader.readLine("\r\n"), 3000)
+  doAssert "echo-message" in request and "server-time" in request
+  await upstream.write(":irc.test CAP * ACK :echo-message server-time batch draft/multiline\r\n")
+  let capEnd = await withTimeout(reader.readLine("\r\n"), 3000)
+  let ack = parseIrcMessage(capEnd)
+  doAssert ack.command == "CAP" and ack.params == @["END"]
+  await upstream.write(":irc.test 001 accepted :Welcome\r\n" &
+    ":accepted!u@host JOIN #room\r\n" &
+    ":irc.test 353 accepted = #room :accepted @+Alice!a@host\r\n" &
+    ":irc.test 353 accepted = #room :+Bob!b@host\r\n" &
+    ":irc.test 366 accepted #room :End of NAMES\r\n" &
+    "@time=2026-03-25T01:02:03.456Z :Bob!b@host PRIVMSG #room :hello\r\n")
+  let connected = await readMsg(tc)
+  doAssert connected.kind == bmkServerConnected and connected.scServer == "oftc"
+  doAssert connected.scNick == "accepted" and connected.scEchoMessage
+  doAssert connected.scMultiline == MultilineLimits(enabled: true, maxBytes: 2000, maxLines: 5)
+  var updates = 0
+  var lastId = 0'i64
+  var received = false
+  while not received:
+    let frame = await readMsg(tc)
+    case frame.kind
+    of bmkChannelUpdate:
+      inc updates
+      doAssert frame.cuChannel.name == "#room"
+      if updates == 2:
+        doAssert frame.cuChannel.users == {"accepted": "", "Alice": "@+", "Bob": "+"}.toTable
+    of bmkMessage:
+      doAssert frame.msgServer == "oftc" and not frame.msgReplay
+      doAssert frame.msgData.id > lastId
+      lastId = frame.msgData.id
+      if frame.msgData.kind == "privmsg":
+        doAssert frame.msgData.text == "hello" and frame.msgData.source == "Bob"
+        doAssert frame.msgData.serverTime == "2026-03-25T01:02:03.456Z"
+        received = true
+    else:
+      doAssert false, "Unexpected live frame " & $frame.kind
+  doAssert updates == 2
+
+  let viewer = await connectClient(clientName = "viewer")
+  let hello = await readMsg(viewer)
+  doAssert hello.kind == bmkHelloOk and hello.helloOkServers.len == 2
+  var snapshot = false
+  for i in 0 ..< 2:
+    let networkState = await readMsg(viewer)
+    doAssert networkState.kind == bmkServerState
+    if networkState.ssServer == "oftc":
+      doAssert networkState.ssConnected and networkState.ssNick == "accepted" and networkState.ssEchoMessage
+      doAssert networkState.ssMultiline == connected.scMultiline
+      doAssert networkState.ssChannels.len == 1 and networkState.ssChannels[0].users.len == 3
+      snapshot = true
+  doAssert snapshot
+  await closeClient(viewer)
+
+  await sendMsg(tc, BouncerMsg(kind: bmkSendPrivmsg,
+    spServer: "oftc", spTarget: "#room", spText: "first\n\n第三行"))
+  let opening = parseIrcMessage(await withTimeout(reader.readLine("\r\n"), 3000))
+  doAssert opening.command == "BATCH" and opening.params[1] == batchMultiline
+  let batchId = opening.params[0][1 .. ^1]
+  for expected in ["first", "", "第三行"]:
+    let part = parseIrcMessage(await withTimeout(reader.readLine("\r\n"), 3000))
+    doAssert part.command == "PRIVMSG" and part.getBatchRef() == batchId
+    doAssert part.params == @["#room", expected]
+  let closing = parseIrcMessage(await withTimeout(reader.readLine("\r\n"), 3000))
+  doAssert closing.command == "BATCH" and closing.params == @["-" & batchId]
+  await upstream.write(":irc.test CAP accepted DEL :draft/multiline\r\n")
+  let disabled = await readMsg(tc)
+  doAssert disabled.kind == bmkServerConnected and not disabled.scMultiline.enabled
+
+  await sendMsg(tc, BouncerMsg(kind: bmkRaw, rawServer: "oftc",
+    rawLine: "NOTICE #room :" & repeat("x", 520)))
+  let rejected = await readMsg(tc)
+  doAssert rejected.kind == bmkError and rejected.errServer == "oftc"
+  doAssert rejected.errTarget == "#room" and rejected.errCommand == "NOTICE"
+  doAssert rejected.errText == "Command failed"
+  await upstream.write(":irc.test CAP accepted DEL :echo-message\r\n")
+  let removed = await readMsg(tc)
+  doAssert removed.kind == bmkServerConnected and not removed.scEchoMessage
+  await sendMsg(tc, BouncerMsg(kind: bmkSendPrivmsg,
+    spServer: "oftc", spTarget: "#room", spText: "local echo"))
+  let outgoing = await withTimeout(reader.readLine("\r\n"), 3000)
+  doAssert outgoing == "PRIVMSG #room :local echo"
+  # A non-echo server leaves optimistic local echo entirely to the client.
+  await upstream.write(":irc.test CAP accepted ACK :echo-message\r\n")
+  let restored = await readMsg(tc)
+  doAssert restored.kind == bmkServerConnected and restored.scEchoMessage
+  upstream.close()
+  let disconnected = await readMsg(tc)
+  doAssert disconnected.kind == bmkServerDisconnected and disconnected.sdServer == "oftc"
+  let console = await readMsg(tc)
+  doAssert console.kind == bmkMessage and console.msgData.kind == "system"
+  await sendMsg(tc, BouncerMsg(kind: bmkSendPrivmsg,
+    spServer: "oftc", spTarget: "#room", spText: "not delivered"))
+  let failure = await readMsg(tc)
+  doAssert failure.kind == bmkError and failure.errServer == "oftc"
+  doAssert failure.errTarget == "#room" and failure.errCommand == "PRIVMSG"
+  doAssert failure.errText == "Network is offline"
+  echo "  PASS: Live IRC registration, split roster, echo negotiation and timestamp"
+
+  # Reconnect is an in-place operation. Detect remove/add pairs and lost
+  # channel membership by driving a second real handshake.
+  await sendMsg(tc, BouncerMsg(kind: bmkSendPrivmsg, spServer: "testnet",
+    spTarget: "BouncerServ", spText: "network connect oftc"))
+  let notice = await readMsg(tc)
+  doAssert notice.kind == bmkMessage and notice.msgServer == "testnet"
+  doAssert notice.msgData.source == "BouncerServ" and "Reconnecting" in notice.msgData.text
+  let second = await withTimeout(listener.accept(), 3000)
+  let secondReader = newBufferedReader(second.AsyncStream)
+  for i in 0 ..< 3:
+    let line = await withTimeout(secondReader.readLine("\r\n"), 3000)
+    doAssert line.len > 0
+  await second.write(":irc.test CAP * LS :\r\n:irc.test 001 accepted2 :Welcome\r\n")
+  let endLine = await withTimeout(secondReader.readLine("\r\n"), 3000)
+  doAssert parseIrcMessage(endLine).command == "CAP"
+  let joinLine = await withTimeout(secondReader.readLine("\r\n"), 3000)
+  let rejoin = parseIrcMessage(joinLine)
+  doAssert rejoin.command == "JOIN" and rejoin.params == @["#room"]
+  let reconnected = await readMsg(tc)
+  doAssert reconnected.kind == bmkServerConnected and reconnected.scNick == "accepted2"
+  doAssert not reconnected.scEchoMessage
+  let online = await readMsg(tc)
+  doAssert online.kind == bmkMessage and online.msgData.id > console.msgData.id
+  let welcome = await readMsg(tc)
+  doAssert welcome.kind == bmkMessage and welcome.msgData.kind == "numeric"
+  second.close()
+  let offline = await readMsg(tc)
+  doAssert offline.kind == bmkServerDisconnected
+  let systemMsg = await readMsg(tc)
+  doAssert systemMsg.kind == bmkMessage and systemMsg.msgData.kind == "system"
+  echo "  PASS: Reconnect preserves channel membership, history and server identity"
+
 proc testDynamicNetworks(bouncer: Bouncer): CpsVoidFuture {.cps.} =
   echo "--- Test 3: Dynamic network management ---"
 
@@ -156,11 +303,14 @@ proc testDynamicNetworks(bouncer: Bouncer): CpsVoidFuture {.cps.} =
   let stateMsg = await readMsg(tc)
   assert stateMsg.kind == bmkServerState
 
+  # Keep the new network local, with no dependency on external DNS or IRC.
+  let upstream = tcpListen("127.0.0.1", 0)
+  let port = upstream.localPort()
   # Create a new network via BouncerServ
   echo "  Creating network 'oftc'..."
   await sendMsg(tc, BouncerMsg(kind: bmkSendPrivmsg,
     spServer: "testnet", spTarget: "BouncerServ",
-    spText: "network create -name oftc -host irc.oftc.net -port 6667"))
+    spText: "network create -name oftc -host 127.0.0.1 -port " & $port))
 
   # Should get server_added broadcast + BouncerServ notice (2 messages)
   var gotNotice = false
@@ -191,10 +341,12 @@ proc testDynamicNetworks(bouncer: Bouncer): CpsVoidFuture {.cps.} =
   for s in savedConfig["servers"]:
     if s["name"].getStr() == "oftc":
       foundOftc = true
-      assert s["host"].getStr() == "irc.oftc.net"
-      assert s["port"].getInt() == 6667
+      assert s["host"].getStr() == "127.0.0.1"
+      assert s["port"].getInt() == port
   assert foundOftc, "Config should contain 'oftc' server"
   echo "  Config persisted correctly"
+
+  await testLiveNetwork(tc, upstream)
 
   # Delete the network
   echo "  Deleting network 'oftc'..."
@@ -214,6 +366,7 @@ proc testDynamicNetworks(bouncer: Bouncer): CpsVoidFuture {.cps.} =
       assert msg.srServer == "oftc"
       echo "  Got server_removed for: ", msg.srServer
 
+  upstream.close()
   assert gotDeleteNotice, "Expected BouncerServ notice for network delete"
   assert gotServerRemoved, "Expected server_removed broadcast"
   assert not bouncer.servers.hasKey("oftc"), "Server 'oftc' should be removed from bouncer.servers"
@@ -349,7 +502,7 @@ proc testSearch(bouncer: Bouncer): CpsVoidFuture {.cps.} =
   for i in 0 ..< 3:
     let msg = await readMsg(tc)
     assert msg.kind == bmkMessage
-    assert msg.msgData.source == "BouncerServ"
+    assert msg.msgData.source == "BouncerServ" and msg.msgServer == "testnet"
     resultLines.add(msg.msgData.text)
     echo "  Search result: ", msg.msgData.text
 
@@ -551,6 +704,12 @@ proc testDuplicateNetwork(bouncer: Bouncer): CpsVoidFuture {.cps.} =
 # Test 10: Message replay with buffered data
 # ============================================================
 
+proc bulkReplayFixture(): MessageRingBuffer =
+  result = newMessageRingBuffer(32)
+  for id in 1 .. 32:
+    result.push(BufferedMessage(id: id.int64, kind: "privmsg", source: "alice",
+      target: "#bulk", text: repeat('x', 16 * 1024)))
+
 proc testReplayWithData(bouncer: Bouncer): CpsVoidFuture {.cps.} =
   echo "--- Test 10: Message replay ---"
 
@@ -570,14 +729,15 @@ proc testReplayWithData(bouncer: Bouncer): CpsVoidFuture {.cps.} =
   while not replayEnded:
     let msg = await readMsg(tc)
     if msg.kind == bmkMessage:
+      assert msg.msgReplay
       replayedMessages.add(msg.msgData)
     elif msg.kind == bmkReplayEnd:
       replayEnded = true
       echo "  Replay ended, newestId=", msg.reNewestId
 
   echo "  Replayed ", replayedMessages.len, " messages"
-  # We inserted 4 messages + 1 delivery tracking test message = 5 total
-  assert replayedMessages.len >= 4, "Expected at least 4 replayed messages, got: " & $replayedMessages.len
+  # The tracking probe used a direct broadcast, outside the ring buffer.
+  assert replayedMessages.len == 4
 
   # Request replay since ID 2 (should skip first 2)
   await sendMsg(tc, BouncerMsg(kind: bmkReplay,
@@ -597,6 +757,59 @@ proc testReplayWithData(bouncer: Bouncer): CpsVoidFuture {.cps.} =
   assert replayedSince2.len < replayedMessages.len,
     "Should have fewer messages when replaying since ID 2"
 
+  # A page may end before the newest row. Follow its cursor until done.
+  var cursor = 0'i64
+  var delivered: seq[int64]
+  var more = true
+  while more:
+    await sendMsg(tc, BouncerMsg(kind: bmkReplay, replayServer: "testnet",
+      replayChannel: "#test", replaySinceId: cursor, replayLimit: 2))
+    var count = 0
+    var ended = false
+    while not ended:
+      let frame = await readMsg(tc)
+      if frame.kind == bmkMessage:
+        doAssert frame.msgReplay and frame.msgData.id > cursor
+        delivered.add(frame.msgData.id)
+        inc count
+      else:
+        doAssert frame.kind == bmkReplayEnd and count in 1 .. 2
+        doAssert frame.reNewestId == delivered[^1] and frame.reNewestId > cursor
+        cursor = frame.reNewestId
+        more = frame.reHasMore
+        ended = true
+  doAssert delivered.len == replayedMessages.len
+  for pos in 0 ..< delivered.len:
+    doAssert delivered[pos] == replayedMessages[pos].id
+  # The initial recent window is already at the tail.
+  await sendMsg(tc, BouncerMsg(kind: bmkReplay, replayServer: "testnet",
+    replayChannel: "#test", replaySinceId: -1, replayLimit: 2))
+  for i in 0 ..< 2:
+    let frame = await readMsg(tc)
+    doAssert frame.kind == bmkMessage and frame.msgReplay
+    doAssert frame.msgData.id == delivered[delivered.len - 2 + i]
+  let endFrame = await readMsg(tc)
+  doAssert endFrame.kind == bmkReplayEnd and not endFrame.reHasMore
+  doAssert endFrame.reNewestId == cursor
+  # Start a live broadcast while a replay page is still draining. Its
+  # newline-delimited frames and cursor must stay together on the socket.
+  let bulk = bulkReplayFixture()
+  bouncer.buffers[bufferKey("testnet", "#bulk")] = bulk
+  await sendMsg(tc, BouncerMsg(kind: bmkReplay, replayServer: "testnet",
+    replayChannel: "#bulk", replaySinceId: 0, replayLimit: 32))
+  let first = await readMsg(tc)
+  doAssert first.kind == bmkMessage and first.msgReplay and first.msgData.id == 1
+  let liveWrite = broadcastToClients(bouncer, "testnet", BufferedMessage(
+    id: 33, kind: "privmsg", source: "bob", target: "#bulk", text: "live"))
+  for expected in 2 .. 32:
+    let frame = await readMsg(tc)
+    doAssert frame.kind == bmkMessage and frame.msgReplay and frame.msgData.id == expected.int64
+    doAssert frame.msgData.text.len == 16 * 1024
+  let finalPage = await readMsg(tc)
+  doAssert finalPage.kind == bmkReplayEnd and finalPage.reNewestId == 32
+  let live = await readMsg(tc)
+  doAssert live.kind == bmkMessage and not live.msgReplay and live.msgData.text == "live"
+  await liveWrite
   await closeClient(tc)
   echo "  PASS: Message replay"
   echo ""
@@ -672,9 +885,12 @@ proc runAllTests(): CpsVoidFuture {.cps.} =
   cleanup()
 
 block:
-  let fut = runAllTests()
+  let fut = withTimeout(runAllTests(), 15000)
   runCps(fut)
+  if fut.hasError(): raise fut.getError()
 
 echo "============================================"
 echo "ALL BOUNCER E2E TESTS PASSED!"
 echo "============================================"
+
+removeDir(testDir)

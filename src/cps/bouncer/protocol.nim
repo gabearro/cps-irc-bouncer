@@ -4,7 +4,7 @@
 ## Each message is a single JSON object terminated by '\n'.
 ## Uses std/json for simplicity — performance is not critical on Unix sockets.
 
-import std/[json, tables]
+import std/[json, tables, strutils]
 import ./types
 
 type
@@ -53,6 +53,9 @@ type
     of bmkServerState:
       ssServer*: string
       ssConnected*: bool
+      ssEchoMessage*: bool
+      ssMultiline*: MultilineLimits
+      ssRules*: seq[string]     ## Optional upstream ISUPPORT name and channel rules
       ssNick*: string
       ssChannels*: seq[ChannelState]
     of bmkReplay:
@@ -63,10 +66,12 @@ type
     of bmkMessage:
       msgServer*: string
       msgData*: BufferedMessage
+      msgReplay*: bool
     of bmkReplayEnd:
       reServer*: string
       reChannel*: string
-      reNewestId*: int64
+      reNewestId*: int64     ## Cursor through the last delivered message
+      reHasMore*: bool       ## More IDs remain after this forward page
     of bmkSendPrivmsg:
       spServer*: string
       spTarget*: string
@@ -106,6 +111,8 @@ type
     of bmkServerConnected:
       scServer*: string
       scNick*: string
+      scEchoMessage*: bool
+      scMultiline*: MultilineLimits
     of bmkServerDisconnected:
       sdServer*: string
       sdReason*: string
@@ -137,10 +144,44 @@ type
       srchHasMore*: bool
     of bmkError:
       errText*: string
+      errServer*, errTarget*, errCommand*: string
+
+type CommandRoute* = tuple[server, command, target: string]
+
+proc upstreamRoute*(msg: BouncerMsg): CommandRoute =
+  ## Retain only the destination needed to report failures to the sender.
+  ## Never reflect the original command, credentials, or message body.
+  case msg.kind
+  of bmkSendPrivmsg:
+    if msg.spTarget.toLowerAscii() != "bouncerserv":
+      result = (msg.spServer, "PRIVMSG", msg.spTarget)
+  of bmkSendNotice: result = (msg.snServer, "NOTICE", msg.snTarget)
+  of bmkJoin: result = (msg.joinServer, "JOIN", msg.joinChannel)
+  of bmkPart: result = (msg.partServer, "PART", msg.partChannel)
+  of bmkNick: result = (msg.nickServer, "NICK", "")
+  of bmkAway: result = (msg.awayServer, "AWAY", "")
+  of bmkBack: result = (msg.backServer, "AWAY", "")
+  of bmkRaw:
+    result = (msg.rawServer, "IRC", "")
+    let raw = parseIrcMessage(msg.rawLine)
+    if raw.command in ["PRIVMSG", "NOTICE", "TOPIC", "JOIN", "PART", "WHOIS"] and
+        raw.params.len > 0:
+      result = (msg.rawServer, raw.command, raw.params[0])
+  else: discard
 
 # ============================================================
 # JSON serialization helpers
 # ============================================================
+
+proc putMultiline(node: JsonNode, limits: MultilineLimits) =
+  if limits.enabled:
+    node["multiline"] = %*{"maxBytes": limits.maxBytes, "maxLines": limits.maxLines}
+
+proc getMultiline(node: JsonNode): MultilineLimits =
+  let policy = node.getOrDefault("multiline")
+  if policy != nil and policy.kind == JObject:
+    result = MultilineLimits(enabled: true, maxBytes: policy.getOrDefault("maxBytes").getInt(),
+      maxLines: policy.getOrDefault("maxLines").getInt())
 
 proc tagsToJson(tags: Table[string, string]): JsonNode =
   result = newJObject()
@@ -244,6 +285,9 @@ proc toJsonLine*(msg: BouncerMsg): string =
     j["type"] = newJString("server_state")
     j["server"] = newJString(msg.ssServer)
     j["connected"] = newJBool(msg.ssConnected)
+    if msg.ssEchoMessage: j["echoMessage"] = newJBool(true)
+    j.putMultiline(msg.ssMultiline)
+    if msg.ssRules.len > 0: j["rules"] = %msg.ssRules
     j["nick"] = newJString(msg.ssNick)
     var chans = newJArray()
     for ch in msg.ssChannels:
@@ -258,6 +302,7 @@ proc toJsonLine*(msg: BouncerMsg): string =
   of bmkMessage:
     j["type"] = newJString("message")
     j["server"] = newJString(msg.msgServer)
+    if msg.msgReplay: j["replay"] = newJBool(true)
     let msgJson = bufferedMessageToJson(msg.msgData)
     for k, v in msgJson.pairs:
       j[k] = v
@@ -266,6 +311,7 @@ proc toJsonLine*(msg: BouncerMsg): string =
     j["server"] = newJString(msg.reServer)
     j["channel"] = newJString(msg.reChannel)
     j["newestId"] = newJInt(msg.reNewestId)
+    if msg.reHasMore: j["hasMore"] = newJBool(true)
   of bmkSendPrivmsg:
     j["type"] = newJString("send_privmsg")
     j["server"] = newJString(msg.spServer)
@@ -317,6 +363,8 @@ proc toJsonLine*(msg: BouncerMsg): string =
     j["type"] = newJString("server_connected")
     j["server"] = newJString(msg.scServer)
     j["nick"] = newJString(msg.scNick)
+    if msg.scEchoMessage: j["echoMessage"] = newJBool(true)
+    j.putMultiline(msg.scMultiline)
   of bmkServerDisconnected:
     j["type"] = newJString("server_disconnected")
     j["server"] = newJString(msg.sdServer)
@@ -365,6 +413,9 @@ proc toJsonLine*(msg: BouncerMsg): string =
   of bmkError:
     j["type"] = newJString("error")
     j["text"] = newJString(msg.errText)
+    if msg.errServer.len > 0: j["server"] = %msg.errServer
+    if msg.errTarget.len > 0: j["target"] = %msg.errTarget
+    if msg.errCommand.len > 0: j["command"] = %msg.errCommand
   result = $j
 
 # ============================================================
@@ -396,9 +447,16 @@ proc parseBouncerMsg*(line: string): BouncerMsg =
     if chansNode != nil and chansNode.kind == JArray:
       for ch in chansNode:
         channels.add(jsonToChannelState(ch))
-    result = BouncerMsg(kind: bmkServerState,
+    var rules: seq[string]
+    let tokens = j.getOrDefault("rules")
+    if tokens != nil and tokens.kind == JArray:
+      for token in tokens:
+        if token.kind == JString: rules.add(token.getStr())
+    result = BouncerMsg(kind: bmkServerState, ssRules: rules,
       ssServer: j["server"].getStr(),
       ssConnected: j.getOrDefault("connected").getBool(),
+      ssEchoMessage: j.getOrDefault("echoMessage").getBool(),
+      ssMultiline: j.getMultiline(),
       ssNick: j.getOrDefault("nick").getStr(),
       ssChannels: channels)
   of "replay":
@@ -410,12 +468,14 @@ proc parseBouncerMsg*(line: string): BouncerMsg =
   of "message":
     result = BouncerMsg(kind: bmkMessage,
       msgServer: j["server"].getStr(),
+      msgReplay: j.getOrDefault("replay").getBool(false),
       msgData: jsonToBufferedMessage(j))
   of "replay_end":
     result = BouncerMsg(kind: bmkReplayEnd,
       reServer: j["server"].getStr(),
       reChannel: j.getOrDefault("channel").getStr(),
-      reNewestId: j.getOrDefault("newestId").getBiggestInt())
+      reNewestId: j.getOrDefault("newestId").getBiggestInt(),
+      reHasMore: j.getOrDefault("hasMore").getBool())
   of "send_privmsg":
     result = BouncerMsg(kind: bmkSendPrivmsg,
       spServer: j["server"].getStr(),
@@ -466,7 +526,8 @@ proc parseBouncerMsg*(line: string): BouncerMsg =
   of "server_connected":
     result = BouncerMsg(kind: bmkServerConnected,
       scServer: j["server"].getStr(),
-      scNick: j.getOrDefault("nick").getStr())
+      scNick: j.getOrDefault("nick").getStr(),
+      scEchoMessage: j.getOrDefault("echoMessage").getBool(), scMultiline: j.getMultiline())
   of "server_disconnected":
     result = BouncerMsg(kind: bmkServerDisconnected,
       sdServer: j["server"].getStr(),
@@ -511,6 +572,9 @@ proc parseBouncerMsg*(line: string): BouncerMsg =
       srchHasMore: j.getOrDefault("hasMore").getBool())
   of "error":
     result = BouncerMsg(kind: bmkError,
+      errServer: j.getOrDefault("server").getStr(),
+      errTarget: j.getOrDefault("target").getStr(),
+      errCommand: j.getOrDefault("command").getStr(),
       errText: j.getOrDefault("text").getStr())
   else:
     result = BouncerMsg(kind: bmkError,

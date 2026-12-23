@@ -20,24 +20,16 @@ type
     messages*: seq[BufferedMessage]
     hasMore*: bool
 
-proc matchesQuery(msg: BufferedMessage, query: SearchQuery, bufKey: string): bool =
-  ## Check if a single message matches the search query.
-  # Server filter
-  if query.serverName.len > 0:
-    let colonIdx = bufKey.find(':')
-    if colonIdx >= 0:
-      let server = bufKey[0 ..< colonIdx]
-      if server.toLowerAscii() != query.serverName.toLowerAscii():
-        return false
-
+proc matchesQuery(msg: BufferedMessage, query: SearchQuery, needle: string): bool =
+  if msg.kind notin ["privmsg", "notice", "action"]: return false
   # Channel filter
   if query.channel.len > 0:
-    if msg.target.toLowerAscii() != query.channel.toLowerAscii():
+    if cmpIgnoreCase(msg.target, query.channel) != 0:
       return false
 
   # Nick filter
   if query.nick.len > 0:
-    if msg.source.toLowerAscii() != query.nick.toLowerAscii():
+    if cmpIgnoreCase(msg.source, query.nick) != 0:
       return false
 
   # ID range filters
@@ -47,21 +39,7 @@ proc matchesQuery(msg: BufferedMessage, query: SearchQuery, bufKey: string): boo
     return false
 
   # Text filter (substring, case-insensitive)
-  if query.text.len > 0:
-    if msg.text.toLowerAscii().find(query.text.toLowerAscii()) < 0:
-      return false
-
-  # Only search message-like kinds
-  if msg.kind notin ["privmsg", "notice", "action"]:
-    return false
-
-  return true
-
-proc getBufferKeyList(bouncer: Bouncer): seq[string] =
-  ## Get all buffer keys (non-CPS helper).
-  result = @[]
-  for key in bouncer.buffers.keys:
-    result.add(key)
+  needle.len == 0 or needle in msg.text.toLowerAscii()
 
 proc searchBuffers*(bouncer: Bouncer, query: SearchQuery): SearchResult =
   ## Search across all message buffers matching the query.
@@ -69,14 +47,13 @@ proc searchBuffers*(bouncer: Bouncer, query: SearchQuery): SearchResult =
   result.messages = @[]
   result.hasMore = false
 
-  let keys = getBufferKeyList(bouncer)
-  for key in keys:
-    if key notin bouncer.buffers:
-      continue
-    let rb = bouncer.buffers[key]
-    let messages = rb.getAllMessages()
-    for msg in messages:
-      if matchesQuery(msg, query, key):
+  let needle = query.text.toLowerAscii()
+  for key, rb in bouncer.buffers:
+    if query.serverName.len > 0:
+      let sep = key.find(':')
+      if sep >= 0 and cmpIgnoreCase(key[0 ..< sep], query.serverName) != 0: continue
+    for msg in rb.messages:
+      if matchesQuery(msg, query, needle):
         result.messages.add(msg)
         if result.messages.len > limit:
           result.hasMore = true

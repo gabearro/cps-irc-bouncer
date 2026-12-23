@@ -4,7 +4,7 @@
 ## connects a client via Unix socket, performs the hello handshake,
 ## verifies server state is received, sends a replay request.
 
-import std/[json, tables, os]
+import std/[tempfiles, tables, os]
 import cps/runtime
 import cps/transform
 import cps/eventloop
@@ -12,8 +12,6 @@ import cps/io/streams
 import cps/io/unix
 import cps/io/buffered
 import cps/io/timeouts
-import cps/concurrency/signals
-import cps/concurrency/taskgroup
 import cps/bouncer/types
 import cps/bouncer/protocol
 import cps/bouncer/buffer
@@ -21,9 +19,10 @@ import cps/bouncer/state
 import cps/bouncer/server
 import cps/bouncer/daemon
 
-const
-  testSocketPath = "/tmp/cps-bouncer-integ-test.sock"
-  testLogDir = "/tmp/cps-bouncer-integ-logs/"
+let
+  testDir = createTempDir("cps-bnc-", "")
+  testSocketPath = testDir / "test.sock"
+  testLogDir = testDir / "logs" & "/"
 
 proc cleanup() =
   discard tryRemoveFile(testSocketPath)
@@ -166,13 +165,38 @@ proc runStopWakeRegression(): CpsVoidFuture {.cps.} =
   await withTimeout(detachFut, 1000)
   cleanup()
 
-block:
-  let fut = runTest()
-  runCps(fut)
+block testRestart:
+  let config = BouncerConfig(socketPath: testSocketPath, logDir: testLogDir,
+    bufferSize: 10, servers: @[BouncerServerConfig(name: "testnet",
+    host: "127.0.0.1", port: 1, nick: "testbot")])
+  let console = newMessageRingBuffer(10)
+  console.push(BufferedMessage(id: 112, kind: "system", text: "online"))
+  console.flushToDisk(testLogDir, "testnet", "")
+  let first = newBouncer(config)
+  initServersFromConfig(first, config)
+  doAssert first.servers["testnet"].nextMsgId == 112
+  let privateChat = newMessageRingBuffer(10)
+  privateChat.push(BufferedMessage(id: 141, kind: "privmsg", target: "testbot", text: "hello"))
+  first.buffers[bufferKey("testnet", "testbot")] = privateChat
+  first.flushAll()
+  let restored = newBouncer(config)
+  initServersFromConfig(restored, config)
+  let connected = processEvent(restored.servers["testnet"], IrcEvent(kind: iekConnected))
+  doAssert connected[0].id == 142
+  echo "PASS: server and private message cursors survive restart without autojoin"
+  cleanup()
 
 block:
-  let fut = runStopWakeRegression()
+  let fut = withTimeout(runTest(), 5000)
   runCps(fut)
+  if fut.hasError(): raise fut.getError()
+
+block:
+  let fut = withTimeout(runStopWakeRegression(), 5000)
+  runCps(fut)
+  if fut.hasError(): raise fut.getError()
   echo "PASS: bouncer stop wake regression"
 
 echo "\nBouncer integration test complete!"
+
+removeDir(testDir)

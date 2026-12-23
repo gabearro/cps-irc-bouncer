@@ -15,6 +15,7 @@ import cps/concurrency/taskgroup
 import ./types
 import ./protocol
 import ./buffer
+from ./state import removeChannel
 import ./bouncerserv
 import ./search
 
@@ -47,10 +48,22 @@ proc writeClientLine(session: ClientSession, line: string): CpsVoidFuture {.cps.
   ## A browser bridge must never be able to backpressure the IRC event
   ## consumer indefinitely. Drop a client whose socket cannot drain promptly;
   ## its next connection can recover every missed message through replay.
+  if session.stream.closed: return
+  let previous = session.writer
+  let done = newCpsVoidFuture()
+  session.writer = done
   try:
-    await withTimeout(session.stream.write(line), ClientWriteTimeoutMs)
+    if previous != nil: await previous
+    if not session.stream.closed:
+      let write = session.stream.write(line)
+      if write.finished:
+        if write.hasError(): session.stream.close()
+      else:
+        await withTimeout(write, ClientWriteTimeoutMs)
   except CatchableError:
     session.stream.close()
+  if session.writer == done: session.writer = nil
+  done.complete()
 
 proc sendLine*(session: ClientSession, msg: BouncerMsg): CpsVoidFuture {.cps.} =
   ## Send a bouncer message to a client session as a JSON line.
@@ -60,6 +73,17 @@ proc sendLine*(session: ClientSession, msg: BouncerMsg): CpsVoidFuture {.cps.} =
 proc sendLineRaw*(session: ClientSession, line: string): CpsVoidFuture {.cps.} =
   ## Send a raw string line to a client session.
   await writeClientLine(session, line)
+
+proc broadcastLine*(bouncer: Bouncer, line: string, deliveryKey: string = "",
+                    messageId: int64 = 0): CpsVoidFuture {.cps.} =
+  # A disconnect can remove a client while a previous write is suspended.
+  # Copy only the session references, keeping the recipient set stable.
+  let recipients = bouncer.clients
+  for i in 0 ..< recipients.len:
+    let session = recipients[i]
+    await sendLineRaw(session, line)
+    if deliveryKey.len > 0 and not session.stream.closed:
+      session.lastDeliveredIds[deliveryKey] = messageId
 
 # ============================================================
 # Handshake
@@ -87,12 +111,6 @@ proc doHandshake(bouncer: Bouncer, session: ClientSession): CpsFuture[bool] {.cp
           errText: "Authentication failed"))
         return false
 
-    # Send hello_ok with server list
-    let serverNames = getServerNames(bouncer)
-    await sendLine(session, BouncerMsg(kind: bmkHelloOk,
-      helloOkVersion: 1,
-      helloOkServers: serverNames))
-
     return true
   except CatchableError:
     return false
@@ -101,23 +119,27 @@ proc doHandshake(bouncer: Bouncer, session: ClientSession): CpsFuture[bool] {.cp
 # State sync
 # ============================================================
 
-proc sendServerState(bouncer: Bouncer, session: ClientSession,
-                     server: ServerState): CpsVoidFuture {.cps.} =
-  ## Send full state for a single server to the client.
-  let channels = getChannelList(server)
+proc networkRules(server: ServerState): seq[string] =
+  if server.isupport == nil: return
+  for key in ["CASEMAPPING", "CHANTYPES", "PREFIX", "CHANMODES", "STATUSMSG"]:
+    if key in server.isupport.raw:
+      result.add(key & "=" & server.isupport.raw[key])
 
-  await sendLine(session, BouncerMsg(kind: bmkServerState,
-    ssServer: server.name,
-    ssConnected: server.connected,
-    ssNick: server.currentNick,
-    ssChannels: channels))
-
-proc sendAllState(bouncer: Bouncer, session: ClientSession): CpsVoidFuture {.cps.} =
-  ## Send state for all servers to the client.
-  let servers = getServerList(bouncer)
-  let serverCount = servers.len
-  for i in 0 ..< serverCount:
-    await sendServerState(bouncer, session, servers[i])
+proc initialState(bouncer: Bouncer): string =
+  ## The client reads exactly one state per server after hello_ok. Build a
+  ## single write before yielding so live traffic cannot split that sequence.
+  let names = getServerNames(bouncer)
+  result = BouncerMsg(kind: bmkHelloOk, helloOkVersion: 1,
+    helloOkServers: names).toJsonLine() & "\n"
+  for name in names:
+    let server = bouncer.servers[name]
+    result.add BouncerMsg(kind: bmkServerState,
+      ssServer: server.name, ssConnected: server.connected,
+      ssNick: server.currentNick, ssRules: networkRules(server),
+      ssEchoMessage: server.connected and capEchoMessage in server.enabledCaps,
+      ssMultiline: server.multiline,
+      ssChannels: getChannelList(server)).toJsonLine()
+    result.add '\n'
 
 # ============================================================
 # Message replay
@@ -125,32 +147,32 @@ proc sendAllState(bouncer: Bouncer, session: ClientSession): CpsVoidFuture {.cps
 
 proc replayMessages(bouncer: Bouncer, session: ClientSession,
                     serverName, channel: string,
-                    sinceId: int64, limit: int): CpsVoidFuture {.cps.} =
-  ## Replay buffered messages for a channel.
-  let key = bufferKey(serverName, channel)
+                    sinceId: int64, limit: int): CpsVoidFuture =
+  ## Negative cursors request the newest window. Forward pagination must
+  ## advance only through rows actually sent, even when other IDs exist.
+  let target = if serverName in bouncer.servers:
+                 bouncer.servers[serverName].trackedChannelKey(channel)
+               else: channel
+  let key = bufferKey(serverName, target)
+  var payload = ""
+  var cursor = 0'i64
+  var more = false
   if key in bouncer.buffers:
     let rb = bouncer.buffers[key]
-    # A negative cursor explicitly requests the newest bounded window. Keep
-    # zero as the long-standing "from the beginning" behavior for clients
-    # that use it for complete initial synchronization.
-    let messages = if sinceId < 0:
-      rb.getRecentMessages(limit)
-    else:
-      rb.getMessagesSince(sinceId, limit)
-    let msgCount = messages.len
-    for i in 0 ..< msgCount:
-      await sendLine(session, BouncerMsg(kind: bmkMessage,
-        msgServer: serverName,
-        msgData: messages[i]))
-    await sendLine(session, BouncerMsg(kind: bmkReplayEnd,
-      reServer: serverName,
-      reChannel: channel,
-      reNewestId: rb.newestId()))
-  else:
-    await sendLine(session, BouncerMsg(kind: bmkReplayEnd,
-      reServer: serverName,
-      reChannel: channel,
-      reNewestId: 0))
+    let messages = if sinceId < 0: rb.getRecentMessages(limit)
+                   else: rb.getMessagesSince(sinceId, limit)
+    for message in messages:
+      payload.add BouncerMsg(kind: bmkMessage, msgServer: serverName,
+        msgData: message, msgReplay: true).toJsonLine()
+      payload.add '\n'
+    cursor = if messages.len > 0: messages[^1].id
+             else: min(max(0'i64, sinceId), rb.newestId())
+    more = sinceId >= 0 and limit > 0 and cursor < rb.newestId()
+  payload.add BouncerMsg(kind: bmkReplayEnd, reServer: serverName,
+    reChannel: channel, reNewestId: cursor, reHasMore: more).toJsonLine()
+  payload.add '\n'
+  # Reserve one turn of this session's writer for the complete replay page.
+  writeClientLine(session, payload)
 
 # ============================================================
 # BouncerServ command execution
@@ -160,7 +182,7 @@ proc replayMessages(bouncer: Bouncer, session: ClientSession,
 ## bouncer.onAddServer/onRemoveServer/onReconnectServer/onSaveConfig callbacks
 ## set by daemon.nim during initialization. This avoids circular imports.
 
-proc sendBouncerServNotice(session: ClientSession, text: string): CpsVoidFuture {.cps.} =
+proc sendBouncerServNotice(session: ClientSession, network, text: string): CpsVoidFuture {.cps.} =
   ## Send a NOTICE from BouncerServ to the client.
   let msg = BufferedMessage(
     id: 0,
@@ -171,11 +193,11 @@ proc sendBouncerServNotice(session: ClientSession, text: string): CpsVoidFuture 
     text: text,
   )
   await sendLine(session, BouncerMsg(kind: bmkMessage,
-    msgServer: "",
+    msgServer: network,
     msgData: msg))
 
 proc handleBouncerServCmd(bouncer: Bouncer, session: ClientSession,
-                           cmd: BouncerServCmd): CpsVoidFuture {.cps.} =
+                           network: string, cmd: BouncerServCmd): CpsVoidFuture {.cps.} =
   ## Execute a BouncerServ command and send responses as NOTICEs.
   case cmd.command
   of "help":
@@ -185,16 +207,16 @@ proc handleBouncerServCmd(bouncer: Bouncer, session: ClientSession,
     let lines = helpLines(topic)
     let lineCount = lines.len
     for hlp in 0 ..< lineCount:
-      await sendBouncerServNotice(session, lines[hlp])
+      await sendBouncerServNotice(session, network, lines[hlp])
 
   of "network":
     case cmd.subcommand
     of "create":
       let sc = parseServerConfigFromFlags(cmd)
       if sc.name.len == 0:
-        await sendBouncerServNotice(session, "Error: -name is required")
+        await sendBouncerServNotice(session, network, "Error: -name is required")
       elif sc.host.len == 0:
-        await sendBouncerServNotice(session, "Error: -host is required")
+        await sendBouncerServNotice(session, network, "Error: -host is required")
       else:
         # Check for duplicate
         let names = getServerNames(bouncer)
@@ -205,27 +227,27 @@ proc handleBouncerServCmd(bouncer: Bouncer, session: ClientSession,
             duplicate = true
             break
         if duplicate:
-          await sendBouncerServNotice(session, "Error: network '" & sc.name & "' already exists")
+          await sendBouncerServNotice(session, network, "Error: network '" & sc.name & "' already exists")
         else:
           await bouncer.onAddServer(bouncer, sc)
           bouncer.onSaveConfig(bouncer)
-          await sendBouncerServNotice(session, "Network '" & sc.name & "' created and connecting...")
+          await sendBouncerServNotice(session, network, "Network '" & sc.name & "' created and connecting...")
 
     of "delete":
       let name = if cmd.args.len > 0: cmd.args[0] else: ""
       if name.len == 0:
-        await sendBouncerServNotice(session, "Error: network name is required")
+        await sendBouncerServNotice(session, network, "Error: network name is required")
       elif name notin bouncer.servers:
-        await sendBouncerServNotice(session, "Error: network '" & name & "' not found")
+        await sendBouncerServNotice(session, network, "Error: network '" & name & "' not found")
       else:
         await bouncer.onRemoveServer(bouncer, name)
         bouncer.onSaveConfig(bouncer)
-        await sendBouncerServNotice(session, "Network '" & name & "' removed.")
+        await sendBouncerServNotice(session, network, "Network '" & name & "' removed.")
 
     of "update":
       let name = if cmd.args.len > 0: cmd.args[0] else: ""
       if name.len == 0:
-        await sendBouncerServNotice(session, "Error: network name is required")
+        await sendBouncerServNotice(session, network, "Error: network name is required")
       else:
         var configIdx = -1
         let serverCount = bouncer.config.servers.len
@@ -234,7 +256,7 @@ proc handleBouncerServCmd(bouncer: Bouncer, session: ClientSession,
             configIdx = sci
             break
         if configIdx < 0:
-          await sendBouncerServNotice(session, "Error: network '" & name & "' not found")
+          await sendBouncerServNotice(session, network, "Error: network '" & name & "' not found")
         else:
           var needsReconnect = false
           if "host" in cmd.flags:
@@ -273,55 +295,52 @@ proc handleBouncerServCmd(bouncer: Bouncer, session: ClientSession,
               if chanItem.len > 0:
                 chans.add(chanItem)
             bouncer.config.servers[configIdx].autoJoinChannels = chans
+            if name in bouncer.servers:
+              bouncer.servers[name].client.config.autoJoinChannels = chans
           bouncer.onSaveConfig(bouncer)
           if needsReconnect and name in bouncer.servers:
-            await sendBouncerServNotice(session, "Network '" & name & "' updated. Reconnecting...")
-            let updatedSc = bouncer.config.servers[configIdx]
-            await bouncer.onRemoveServer(bouncer, name)
-            await bouncer.onAddServer(bouncer, updatedSc)
+            await sendBouncerServNotice(session, network, "Network '" & name & "' updated. Reconnecting...")
+            await bouncer.onReconnectServer(bouncer, name)
           else:
-            await sendBouncerServNotice(session, "Network '" & name & "' updated.")
+            await sendBouncerServNotice(session, network, "Network '" & name & "' updated.")
 
     of "status", "":
       let servers = getServerList(bouncer)
       if servers.len == 0:
-        await sendBouncerServNotice(session, "No networks configured.")
+        await sendBouncerServNotice(session, network, "No networks configured.")
       else:
         let serverCount = servers.len
         for sti in 0 ..< serverCount:
           let s = servers[sti]
           let status = if s.connected: "connected" else: "disconnected"
           let chanCount = s.channels.len
-          await sendBouncerServNotice(session, s.name & ": " & status &
+          await sendBouncerServNotice(session, network, s.name & ": " & status &
             " (" & $chanCount & " channels, nick: " & s.currentNick & ")")
 
     of "connect":
       let name = if cmd.args.len > 0: cmd.args[0] else: ""
       if name.len == 0:
-        await sendBouncerServNotice(session, "Error: network name is required")
+        await sendBouncerServNotice(session, network, "Error: network name is required")
       elif name notin bouncer.servers:
-        await sendBouncerServNotice(session, "Error: network '" & name & "' not found")
+        await sendBouncerServNotice(session, network, "Error: network '" & name & "' not found")
       else:
         await bouncer.onReconnectServer(bouncer, name)
-        await sendBouncerServNotice(session, "Reconnecting to '" & name & "'...")
+        await sendBouncerServNotice(session, network, "Reconnecting to '" & name & "'...")
 
     of "disconnect":
       let name = if cmd.args.len > 0: cmd.args[0] else: ""
       if name.len == 0:
-        await sendBouncerServNotice(session, "Error: network name is required")
+        await sendBouncerServNotice(session, network, "Error: network name is required")
       elif name notin bouncer.servers:
-        await sendBouncerServNotice(session, "Error: network '" & name & "' not found")
+        await sendBouncerServNotice(session, network, "Error: network '" & name & "' not found")
       else:
         let server = bouncer.servers[name]
-        if server.connected:
-          try:
-            await server.client.quit("Disconnected via BouncerServ")
-          except CatchableError:
-            discard
-        await sendBouncerServNotice(session, "Disconnected from '" & name & "'.")
+        server.client.config.quitMessage = "Disconnected via BouncerServ"
+        await server.client.disconnect()
+        await sendBouncerServNotice(session, network, "Disconnected from '" & name & "'.")
 
     else:
-      await sendBouncerServNotice(session, "Unknown network subcommand: " & cmd.subcommand)
+      await sendBouncerServNotice(session, network, "Unknown network subcommand: " & cmd.subcommand)
 
   of "channel":
     case cmd.subcommand
@@ -339,47 +358,43 @@ proc handleBouncerServCmd(bouncer: Bouncer, session: ClientSession,
         let chanCount = channels.len
         for ci in 0 ..< chanCount:
           let ch = channels[ci]
-          if filterChannel.len > 0 and ch.name.toLowerAscii() != filterChannel.toLowerAscii():
+          if filterChannel.len > 0 and not sameIrcName(ch.name, filterChannel, s.isupport.caseMappingOf):
             continue
           let detachStr = if ch.detachState == cdsDetached: " [detached]" else: ""
-          await sendBouncerServNotice(session, s.name & " " & ch.name &
+          await sendBouncerServNotice(session, network, s.name & " " & ch.name &
             ": " & $ch.users.len & " users" & detachStr)
           anyOutput = true
       if not anyOutput:
-        await sendBouncerServNotice(session, "No channels found.")
+        await sendBouncerServNotice(session, network, "No channels found.")
 
     of "update":
       if cmd.args.len < 2:
-        await sendBouncerServNotice(session, "Usage: channel update <network> <channel> [flags]")
+        await sendBouncerServNotice(session, network, "Usage: channel update <network> <channel> [flags]")
       else:
         let serverName = cmd.args[0]
         let channelName = cmd.args[1]
         if serverName notin bouncer.servers:
-          await sendBouncerServNotice(session, "Error: network '" & serverName & "' not found")
+          await sendBouncerServNotice(session, network, "Error: network '" & serverName & "' not found")
         else:
           let server = bouncer.servers[serverName]
-          let key = channelName.toLowerAscii()
+          let key = server.trackedChannelKey(channelName)
           if key notin server.channels:
-            await sendBouncerServNotice(session, "Error: channel '" & channelName & "' not found on " & serverName)
+            await sendBouncerServNotice(session, network, "Error: channel '" & channelName & "' not found on " & serverName)
           else:
             if "detached" in cmd.flags:
               server.channels[key].detachState = cdsDetached
               let detachMsg = BouncerMsg(kind: bmkChannelDetach,
                 cdServer: serverName, cdChannel: channelName)
               let detachLine = detachMsg.toJsonLine() & "\n"
-              let dcCount = bouncer.clients.len
-              for dci in 0 ..< dcCount:
-                await sendLineRaw(bouncer.clients[dci], detachLine)
-              await sendBouncerServNotice(session, "Channel " & channelName & " on " & serverName & " detached.")
+              await broadcastLine(bouncer, detachLine)
+              await sendBouncerServNotice(session, network, "Channel " & channelName & " on " & serverName & " detached.")
             elif "attached" in cmd.flags:
               server.channels[key].detachState = cdsAttached
               let attachMsg = BouncerMsg(kind: bmkChannelAttach,
                 caServer: serverName, caChannel: channelName)
               let attachLine = attachMsg.toJsonLine() & "\n"
-              let acCount = bouncer.clients.len
-              for aci in 0 ..< acCount:
-                await sendLineRaw(bouncer.clients[aci], attachLine)
-              await sendBouncerServNotice(session, "Channel " & channelName & " on " & serverName & " reattached.")
+              await broadcastLine(bouncer, attachLine)
+              await sendBouncerServNotice(session, network, "Channel " & channelName & " on " & serverName & " reattached.")
             if "relay" in cmd.flags:
               server.channels[key].detachPolicy.relayDetached = cmd.flags["relay"]
             if "reattach-on" in cmd.flags:
@@ -391,24 +406,24 @@ proc handleBouncerServCmd(bouncer: Bouncer, session: ClientSession,
 
     of "delete":
       if cmd.args.len < 2:
-        await sendBouncerServNotice(session, "Usage: channel delete <network> <channel>")
+        await sendBouncerServNotice(session, network, "Usage: channel delete <network> <channel>")
       else:
         let serverName = cmd.args[0]
         let channelName = cmd.args[1]
         if serverName notin bouncer.servers:
-          await sendBouncerServNotice(session, "Error: network '" & serverName & "' not found")
+          await sendBouncerServNotice(session, network, "Error: network '" & serverName & "' not found")
         else:
           let server = bouncer.servers[serverName]
           if server.connected:
             await server.client.partChannel(channelName, "Removed via BouncerServ")
-          let key = channelName.toLowerAscii()
-          server.channels.del(key)
-          let bkey = bufferKey(serverName, channelName)
+          let key = server.trackedChannelKey(channelName)
+          server.removeChannel(key)
+          let bkey = bufferKey(serverName, key)
           bouncer.buffers.del(bkey)
-          await sendBouncerServNotice(session, "Channel " & channelName & " removed from " & serverName & ".")
+          await sendBouncerServNotice(session, network, "Channel " & channelName & " removed from " & serverName & ".")
 
     else:
-      await sendBouncerServNotice(session, "Unknown channel subcommand: " & cmd.subcommand)
+      await sendBouncerServNotice(session, network, "Unknown channel subcommand: " & cmd.subcommand)
 
   of "search":
     # "search CPS" parses "CPS" as subcommand; prepend it to args for the text
@@ -420,7 +435,7 @@ proc handleBouncerServCmd(bouncer: Bouncer, session: ClientSession,
       searchParts.add(cmd.args[sai])
     let text = searchParts.join(" ")
     if text.len == 0:
-      await sendBouncerServNotice(session, "Usage: search [-in <channel>] [-from <nick>] [-server <name>] [-limit <n>] <text>")
+      await sendBouncerServNotice(session, network, "Usage: search [-in <channel>] [-from <nick>] [-server <name>] [-limit <n>] <text>")
     else:
       let query = SearchQuery(
         text: text,
@@ -431,17 +446,17 @@ proc handleBouncerServCmd(bouncer: Bouncer, session: ClientSession,
       )
       let searchResult = searchBuffers(bouncer, query)
       if searchResult.messages.len == 0:
-        await sendBouncerServNotice(session, "No results found.")
+        await sendBouncerServNotice(session, network, "No results found.")
       else:
         let msgCount = searchResult.messages.len
-        await sendBouncerServNotice(session, "Found " & $msgCount & " result(s):" &
+        await sendBouncerServNotice(session, network, "Found " & $msgCount & " result(s):" &
           (if searchResult.hasMore: " (more available)" else: ""))
         for sri in 0 ..< msgCount:
           let m = searchResult.messages[sri]
-          await sendBouncerServNotice(session, "[" & m.source & " -> " & m.target & "] " & m.text)
+          await sendBouncerServNotice(session, network, "[" & m.source & " -> " & m.target & "] " & m.text)
 
   else:
-    await sendBouncerServNotice(session, "Unknown command: " & cmd.command & ". Try 'help'.")
+    await sendBouncerServNotice(session, network, "Unknown command: " & cmd.command & ". Try 'help'.")
 
 # ============================================================
 # Command dispatch
@@ -450,6 +465,12 @@ proc handleBouncerServCmd(bouncer: Bouncer, session: ClientSession,
 proc handleClientCommand(bouncer: Bouncer, session: ClientSession,
                          msg: BouncerMsg): CpsVoidFuture {.cps.} =
   ## Handle a command from a bouncer client.
+  let route = msg.upstreamRoute()
+  if route.command.len > 0 and
+      (route.server notin bouncer.servers or not bouncer.servers[route.server].connected):
+    await sendLine(session, BouncerMsg(kind: bmkError, errCommand: route.command,
+      errServer: route.server, errTarget: route.target, errText: "Network is offline"))
+    return
   case msg.kind
   of bmkReplay:
     await replayMessages(bouncer, session,
@@ -459,11 +480,11 @@ proc handleClientCommand(bouncer: Bouncer, session: ClientSession,
   of bmkSendPrivmsg:
     if msg.spTarget.toLowerAscii() == "bouncerserv":
       let cmd = parseBouncerServCmd(msg.spText)
-      await handleBouncerServCmd(bouncer, session, cmd)
+      await handleBouncerServCmd(bouncer, session, msg.spServer, cmd)
     elif msg.spServer in bouncer.servers:
       let server = bouncer.servers[msg.spServer]
       if server.connected:
-        await server.client.privMsg(msg.spTarget, msg.spText)
+        await server.client.sendMultiline(msg.spTarget, msg.spText)
 
   of bmkSendNotice:
     if msg.snServer in bouncer.servers:
@@ -502,8 +523,8 @@ proc handleClientCommand(bouncer: Bouncer, session: ClientSession,
   of bmkQuit:
     if msg.quitServer in bouncer.servers:
       let server = bouncer.servers[msg.quitServer]
-      if server.connected:
-        await server.client.quit(msg.quitReason)
+      if msg.quitReason.len > 0: server.client.config.quitMessage = msg.quitReason
+      await server.client.disconnect()
 
   of bmkAway:
     if msg.awayServer in bouncer.servers:
@@ -541,6 +562,23 @@ proc handleClientCommand(bouncer: Bouncer, session: ClientSession,
 # Client connection handler
 # ============================================================
 
+proc dispatchClientLine(bouncer: Bouncer, session: ClientSession,
+                        line: string): CpsVoidFuture {.cps.} =
+  # A failed upstream command belongs to one request. Keep the attached
+  # client alive and distinguish a rejected command from malformed input.
+  var msg: BouncerMsg
+  try:
+    msg = parseBouncerMsg(line)
+  except CatchableError:
+    await sendLine(session, BouncerMsg(kind: bmkError, errText: "Invalid JSON"))
+    return
+  try:
+    await handleClientCommand(bouncer, session, msg)
+  except CatchableError:
+    let route = msg.upstreamRoute()
+    await sendLine(session, BouncerMsg(kind: bmkError, errCommand: route.command,
+      errServer: route.server, errTarget: route.target, errText: "Command failed"))
+
 proc handleClientConnection*(bouncer: Bouncer,
                               stream: UnixStream): CpsVoidFuture {.cps.} =
   ## Handle a single bouncer client connection.
@@ -552,25 +590,27 @@ proc handleClientConnection*(bouncer: Bouncer,
     lastDeliveredIds: initTable[string, int64](),
   )
   bouncer.nextClientId += 1
-  bouncer.clients.add(session)
-
   # Handshake
   let ok = await doHandshake(bouncer, session)
   if not ok:
     stream.close()
-    # Remove from clients list
-    for i in 0 ..< bouncer.clients.len:
-      if bouncer.clients[i].id == session.id:
-        bouncer.clients.delete(i)
-        break
     return
 
   # Load per-client delivery tracking from disk
   if session.clientName.len > 0:
-    session.lastDeliveredIds = loadClientDeliveryIds(bouncer.config.logDir, session.clientName)
+    try:
+      session.lastDeliveredIds = loadClientDeliveryIds(bouncer.config.logDir, session.clientName)
+    except CatchableError as err:
+      stderr.writeLine "Could not load delivery markers: ", err.msg
+
+  # Reserve the first write for the full initial snapshot. Only then can
+  # the client take part in broadcasts, including the AWAY response.
+  let snapshot = initialState(bouncer)
+  bouncer.clients.add(session)
+  await writeClientLine(session, snapshot)
 
   # Auto-away: clear away when first client connects
-  if bouncer.clients.len == 1 and bouncer.config.autoAway:
+  if not stream.closed and bouncer.clients.len == 1 and bouncer.config.autoAway:
     let awayServers = getServerList(bouncer)
     let awayCount = awayServers.len
     for ai in 0 ..< awayCount:
@@ -580,29 +620,17 @@ proc handleClientConnection*(bouncer: Bouncer,
         except CatchableError:
           discard
 
-  # Send state
-  await sendAllState(bouncer, session)
-
   # Read loop
   var connected = true
-  while connected:
+  while connected and not stream.closed:
     try:
-      let line = await session.reader.readLine("\n")
+      let line = await session.reader.readLine("\n", 8 * 1024 * 1024)
       if line.len == 0 and session.reader.atEof:
         connected = false
       elif line.len > 0:
-        try:
-          let msg = parseBouncerMsg(line)
-          await handleClientCommand(bouncer, session, msg)
-        except CatchableError:
-          await sendLine(session, BouncerMsg(kind: bmkError,
-            errText: "Invalid JSON"))
+        await dispatchClientLine(bouncer, session, line)
     except CatchableError:
       connected = false
-
-  # Save per-client delivery tracking to disk
-  if session.clientName.len > 0:
-    saveClientDeliveryIds(bouncer.config.logDir, session.clientName, session.lastDeliveredIds)
 
   # Cleanup
   stream.close()
@@ -610,6 +638,13 @@ proc handleClientConnection*(bouncer: Bouncer,
     if bouncer.clients[i].id == session.id:
       bouncer.clients.delete(i)
       break
+
+  # A failed disk write must not leave the session registered.
+  if session.clientName.len > 0:
+    try:
+      saveClientDeliveryIds(bouncer.config.logDir, session.clientName, session.lastDeliveredIds)
+    except CatchableError as err:
+      stderr.writeLine "Could not save delivery markers: ", err.msg
 
   # Auto-away: set away when last client disconnects
   if bouncer.clients.len == 0 and bouncer.config.autoAway:
@@ -634,7 +669,7 @@ proc isChannelDetached*(bouncer: Bouncer, serverName, target: string): bool =
   ## Check if a channel is detached on this server.
   if serverName in bouncer.servers:
     let server = bouncer.servers[serverName]
-    let key = target.toLowerAscii()
+    let key = server.trackedChannelKey(target)
     if key in server.channels:
       return server.channels[key].detachState == cdsDetached
   return false
@@ -646,7 +681,7 @@ proc checkDetachPolicies*(bouncer: Bouncer, serverName: string,
   if serverName notin bouncer.servers:
     return
   let server = bouncer.servers[serverName]
-  let key = msg.target.toLowerAscii()
+  let key = server.trackedChannelKey(msg.target)
   if key notin server.channels:
     return
   let ch = server.channels[key]
@@ -668,7 +703,7 @@ proc broadcastToClients*(bouncer: Bouncer, serverName: string,
   # Skip if channel is detached (unless relay policy says otherwise)
   if isChannelDetached(bouncer, serverName, msg.target):
     let server = bouncer.servers[serverName]
-    let key = msg.target.toLowerAscii()
+    let key = server.trackedChannelKey(msg.target)
     let policy = server.channels[key].detachPolicy
     # Check relay policy
     if policy.relayDetached == "none":
@@ -683,12 +718,7 @@ proc broadcastToClients*(bouncer: Bouncer, serverName: string,
     msgData: msg)
   let line = bouncerMsg.toJsonLine() & "\n"
   let deliveryKey = bufferKey(serverName, msg.target)
-  let clientCount = bouncer.clients.len
-  for i in 0 ..< clientCount:
-    let session = bouncer.clients[i]
-    await sendLineRaw(session, line)
-    # Track delivery for multi-client sync
-    session.lastDeliveredIds[deliveryKey] = msg.id
+  await broadcastLine(bouncer, line, deliveryKey, msg.id)
 
 proc broadcastChannelUpdate*(bouncer: Bouncer, serverName: string,
                               channel: ChannelState): CpsVoidFuture {.cps.} =
@@ -697,33 +727,27 @@ proc broadcastChannelUpdate*(bouncer: Bouncer, serverName: string,
     cuServer: serverName,
     cuChannel: channel)
   let line = bmsg.toJsonLine() & "\n"
-  let clientCount = bouncer.clients.len
-  for i in 0 ..< clientCount:
-    await sendLineRaw(bouncer.clients[i], line)
+  await broadcastLine(bouncer, line)
 
-proc broadcastServerConnected*(bouncer: Bouncer, serverName, nick: string): CpsVoidFuture {.cps.} =
+proc broadcastServerConnected*(bouncer: Bouncer, serverName, nick: string,
+                               echoMessage: bool = false,
+                               multiline: MultilineLimits = MultilineLimits()): CpsVoidFuture {.cps.} =
   let bmsg = BouncerMsg(kind: bmkServerConnected,
-    scServer: serverName, scNick: nick)
+    scServer: serverName, scNick: nick, scEchoMessage: echoMessage, scMultiline: multiline)
   let line = bmsg.toJsonLine() & "\n"
-  let clientCount = bouncer.clients.len
-  for i in 0 ..< clientCount:
-    await sendLineRaw(bouncer.clients[i], line)
+  await broadcastLine(bouncer, line)
 
 proc broadcastServerDisconnected*(bouncer: Bouncer, serverName, reason: string): CpsVoidFuture {.cps.} =
   let bmsg = BouncerMsg(kind: bmkServerDisconnected,
     sdServer: serverName, sdReason: reason)
   let line = bmsg.toJsonLine() & "\n"
-  let clientCount = bouncer.clients.len
-  for i in 0 ..< clientCount:
-    await sendLineRaw(bouncer.clients[i], line)
+  await broadcastLine(bouncer, line)
 
 proc broadcastNickChanged*(bouncer: Bouncer, serverName, oldNick, newNick: string): CpsVoidFuture {.cps.} =
   let bmsg = BouncerMsg(kind: bmkNickChanged,
     ncServer: serverName, ncOldNick: oldNick, ncNewNick: newNick)
   let line = bmsg.toJsonLine() & "\n"
-  let clientCount = bouncer.clients.len
-  for i in 0 ..< clientCount:
-    await sendLineRaw(bouncer.clients[i], line)
+  await broadcastLine(bouncer, line)
 
 # ============================================================
 # Accept loop
